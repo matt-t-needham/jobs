@@ -2,15 +2,17 @@
 
 A session that believes its work is finished sets `ready_for_review` on its status card.
 Matt's click on the board is the go-ahead; the broker's `review` action checks everything
-again and starts one detached `claude -p "/fresh-eyes-review <PR url>"` in the session's
-worktree. At most one review per PR: a running or done record refuses another; a failed
-one (which produced no review) may be retried.
+again and starts one detached `claude -p "/fresh-eyes-review <PR url>"` in a checkout of
+the PR of its own (`checkout`), not in the session's folder. At most one review per PR: a
+running or done record refuses another; a failed one (which produced no review) may be
+retried.
 
 Records live in ~/jobs/reviews (0700, never mounted), one per PR:
 
-  <owner>_<repo>_<n>.json   {key, url, sessionId, branch, state, startedAt, finishedAt,
+  <owner>_<repo>_<n>.json   {key, url, sessionId, state, startedAt, finishedAt, checkout,
                              pid, pidStart, findings, error}
   <owner>_<repo>_<n>.log    the CLI's output (--output-format json), 0600
+  src/<owner>_<repo>_<n>-<ms>/   the review's checkout, removed when the record finishes
 
 A review is finished when its process exits. `finalise` records the result from the log:
 the broker calls it whenever it reads a record, and summarize.py's cron run calls
@@ -24,12 +26,16 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+log = logging.getLogger("reviews")
 
 RUNNING, DONE, FAILED = "running", "done", "failed"
 STATES = (RUNNING, DONE, FAILED)
@@ -40,6 +46,11 @@ PR_KEY = re.compile(r"([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)#([0-9]+)")
 SKILL = "fresh-eyes-review"
 MODEL = "opus"   # the most capable model the subscription runs (DESIGN.md §12, Model)
 LOG_TAIL = 1024 * 1024   # the result line is the log's last; read at most this much
+GIT_TIMEOUT_S = 180      # each git step of a checkout
+ORPHAN_AGE_S = 3600      # a checkout no running record names, this old, is left over
+# The GitHub remote of a project's checkout: SSH or HTTPS, with or without .git.
+REMOTE_RE = re.compile(r"(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)"
+                       r"([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?")
 
 # The skill reads the diff and the code around it, runs read-only git and gh, may fetch a
 # style guide, and starts its two reviewer agents. Nothing else runs without a person
@@ -88,6 +99,10 @@ def record_path(reviews_dir: Path, key: str) -> Path:
 
 def log_path(reviews_dir: Path, key: str) -> Path:
     return reviews_dir / f"{_stem(key)}.log"
+
+
+def src_dir(reviews_dir: Path) -> Path:
+    return reviews_dir / "src"
 
 
 def ensure_dir(reviews_dir: Path) -> None:
@@ -175,6 +190,57 @@ def start(reviews_dir: Path, rec: Dict[str, Any], worktree: Path, cmd: List[str]
     return rec
 
 
+def _git(args: List[str], cwd: Optional[Path] = None) -> str:
+    try:
+        out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
+                             timeout=GIT_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ReviewError(f"git {args[0]} could not run ({e.__class__.__name__})")
+    if out.returncode != 0:
+        first = (out.stderr.strip().splitlines() or ["failed"])[-1]
+        raise ReviewError(f"git {args[0]} failed: {first[:200]}")
+    return out.stdout
+
+
+def checkout(reviews_dir: Path, key: str, local: Path, now_ms: int) -> Path:
+    """A checkout of the PR of its own, for the review to run in: a fast local clone of the
+    project's folder (`local`), its origin set to that folder's GitHub remote, then the PR's
+    head fetched from GitHub and checked out detached. The session's folder is never
+    touched. `local`'s origin must be the PR's repo. Raises ReviewError (and leaves nothing
+    behind) when any step fails."""
+    m = PR_KEY.fullmatch(key)
+    if not m:
+        raise ReviewError("not a PR key")
+    owner, repo, number = m.group(1), m.group(2), int(m.group(3))
+    remote = _git(["remote", "get-url", "origin"], cwd=local).strip()
+    rm = REMOTE_RE.fullmatch(remote)
+    if not rm or (rm.group(1).lower(), rm.group(2).lower()) != (owner.lower(), repo.lower()):
+        raise ReviewError(f"the project folder's origin isn't github.com/{owner}/{repo}")
+    ensure_dir(reviews_dir)
+    src_dir(reviews_dir).mkdir(mode=0o700, exist_ok=True)
+    dest = src_dir(reviews_dir) / f"{_stem(key)}-{now_ms}"
+    try:
+        _git(["clone", "--quiet", "--no-checkout", "--", str(local), str(dest)])
+        _git(["remote", "set-url", "origin", remote], cwd=dest)
+        _git(["fetch", "--quiet", "origin", f"pull/{number}/head"], cwd=dest)
+        _git(["checkout", "--quiet", "--detach", "FETCH_HEAD"], cwd=dest)
+    except BaseException:
+        remove_checkout(reviews_dir, str(dest))
+        raise
+    return dest
+
+
+def remove_checkout(reviews_dir: Path, path: Any) -> None:
+    """Delete a review's checkout. Only a directory directly under src/ is ever removed."""
+    if not isinstance(path, str) or not path:
+        return
+    p = Path(path)
+    if p.parent != src_dir(reviews_dir) or p.is_symlink():
+        return
+    if p.is_dir():
+        shutil.rmtree(p)
+
+
 def result_of(log: Path) -> Optional[Tuple[bool, str]]:
     """The CLI's final result from the log: (ok, text). None when there is none (the
     process died first). The JSON result is the last line the CLI writes."""
@@ -227,7 +293,17 @@ def finalise(reviews_dir: Path, rec: Dict[str, Any], now_ms: Optional[int] = Non
     else:
         done.update(state=FAILED, error=result[1])
     write(reviews_dir, done)
+    _drop_checkout(reviews_dir, done)
     return done
+
+
+def _drop_checkout(reviews_dir: Path, rec: Dict[str, Any]) -> None:
+    """A finished review's checkout goes. A failed removal is a WARNING, never allowed to
+    hide the result; `finalise_all`'s sweep tries again later."""
+    try:
+        remove_checkout(reviews_dir, rec.get("checkout"))
+    except OSError as e:
+        log.warning("review checkout removal FAILED for %s: %s", rec.get("key"), e.strerror)
 
 
 def finalise_all(reviews_dir: Path) -> Tuple[int, int, int]:
@@ -245,7 +321,35 @@ def finalise_all(reviews_dir: Path) -> Tuple[int, int, int]:
             if not isinstance(rec, dict) or rec.get("state") != RUNNING or not isinstance(rec.get("key"), str):
                 continue
             counts[finalise(reviews_dir, rec)["state"]] += 1
+        _sweep(reviews_dir)
     return counts[RUNNING], counts[DONE], counts[FAILED]
+
+
+def _sweep(reviews_dir: Path) -> None:
+    """Remove left-over checkouts: older than ORPHAN_AGE_S and named by no running record
+    (a broker that died mid-clone, or a removal that failed). The caller holds the lock."""
+    src = src_dir(reviews_dir)
+    if not src.is_dir():
+        return
+    keep = set()
+    for path in reviews_dir.glob("*.json"):
+        try:
+            rec = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("state") == RUNNING and isinstance(rec.get("checkout"), str):
+            keep.add(rec["checkout"])
+    now = time.time()
+    for entry in os.scandir(src):
+        try:
+            if entry.path in keep or now - entry.stat(follow_symlinks=False).st_mtime < ORPHAN_AGE_S:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+        except OSError as e:
+            log.warning("left-over review checkout removal FAILED: %s", e.strerror)
 
 
 def session_place(projects_dir: Path, sid: str) -> Tuple[Optional[str], Optional[str]]:

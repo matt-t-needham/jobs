@@ -34,7 +34,7 @@ SNAPSHOT_VERSION = 1
 TASK_KEYS = (
     "id", "machineId", "projectId", "name", "kind", "status", "detail", "needs",
     "repo", "branch", "startedAt", "lastActivityAt", "costUsd", "tokens", "pid", "alive",
-    "goal", "now", "blocked", "progress", "folder", "contextHash", "readyForReview",
+    "goal", "now", "blocked", "progress", "folder", "contextHash", "readyForReview", "prUrls",
 )
 STATUSES = ("needs-you", "stalled", "working", "idle", "dead", "done")
 KINDS = ("interactive", "bg")
@@ -86,6 +86,12 @@ RETENTION_MS = 14 * 24 * 3_600_000
 # Transcripts started by a person at a terminal. `sdk-cli` is `claude -p` (the broker,
 # the tick, summaries): those are never listed from history.
 HISTORY_ENTRYPOINT = "cli"
+# PRs a session opened (DESIGN.md §9b): the URL `gh pr create` printed, from the session's
+# transcript or one of its subagents'. Nothing else of those transcripts is kept.
+PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
+GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b")
+PR_URLS_MAX = 20        # per session
+PR_PENDING_MAX = 50     # `gh pr create` calls per file still waiting for their result
 
 
 class ConfigError(Exception):
@@ -489,6 +495,113 @@ class Transcripts:
             info.branch = branch
 
 
+def _blocks(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    msg = rec.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def pr_urls_in(s: str) -> List[str]:
+    """Each GitHub PR URL in `s`, rebuilt from its parts (so nothing else of `s` is kept)."""
+    return [f"https://github.com/{m.group(1)}/{m.group(2)}/pull/{int(m.group(3))}"
+            for m in PR_URL_RE.finditer(s)]
+
+
+class PrLinks:
+    """PRs a session opened: the URL in the result of each Bash `gh pr create` call in its
+    transcript and in its subagents' (`<sessionId>/subagents/*.jsonl`), because subagents
+    open most PRs from their own worktrees. A URL anywhere else in a transcript (a prompt,
+    a `gh pr view` result, the model's text) doesn't count. Each file is read once, then
+    only its appended bytes (per path: inode and offset)."""
+
+    def __init__(self) -> None:
+        # path -> (inode, offset of the next unread line, pending tool_use ids, urls)
+        self._files: Dict[str, Tuple[int, int, Dict[str, None], List[str]]] = {}
+        self._seen: set = set()
+
+    def for_session(self, transcript: Path, warnings: List[str]) -> List[str]:
+        paths = [transcript]
+        try:
+            sub = transcript.with_suffix("") / "subagents"
+            paths += sorted(Path(e.path) for e in os.scandir(sub) if e.name.endswith(".jsonl") and e.is_file())
+        except FileNotFoundError:
+            pass  # no subagents
+        except OSError as e:
+            warnings.append(f"cannot list subagent transcripts: {e.strerror}")
+        urls: List[str] = []
+        for p in paths:
+            try:
+                urls.extend(self._read(p))
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                warnings.append(f"cannot read a transcript: {e.strerror}")
+        return list(dict.fromkeys(urls))[:PR_URLS_MAX]
+
+    def forget_unseen(self) -> None:
+        """Drop the state of files not read since the last call (their task left the board)."""
+        self._files = {k: v for k, v in self._files.items() if k in self._seen}
+        self._seen = set()
+
+    def _read(self, path: Path) -> List[str]:
+        st = path.stat()
+        key = str(path)
+        self._seen.add(key)
+        prev = self._files.get(key)
+        if prev is None or prev[0] != st.st_ino or st.st_size < prev[1]:
+            pending: Dict[str, None] = {}
+            urls: List[str] = []
+            offset = 0
+        else:
+            _, offset, pending, urls = prev
+        if st.st_size > offset:
+            with path.open("rb") as f:
+                f.seek(offset)
+                for line in f:
+                    if not line.endswith(b"\n"):
+                        break  # still being written: read it whole next time
+                    offset += len(line)
+                    self._scan(line, pending, urls)
+        self._files[key] = (st.st_ino, offset, pending, urls)
+        return urls
+
+    @staticmethod
+    def _scan(line: bytes, pending: Dict[str, None], urls: List[str]) -> None:
+        if b"pr create" in line:   # cheap filter before parsing
+            rec = _record(line)
+            if rec is not None and rec.get("type") == "assistant":
+                for b in _blocks(rec):
+                    cmd = b.get("input", {}).get("command") if isinstance(b.get("input"), dict) else None
+                    if (b.get("type") == "tool_use" and b.get("name") == "Bash" and isinstance(b.get("id"), str)
+                            and isinstance(cmd, str) and GH_PR_CREATE_RE.search(cmd)):
+                        pending[b["id"]] = None
+                        while len(pending) > PR_PENDING_MAX:
+                            del pending[next(iter(pending))]
+        if pending and b"tool_result" in line:
+            rec = _record(line)
+            if rec is None or rec.get("type") != "user":
+                return
+            for b in _blocks(rec):
+                tid = b.get("tool_use_id")
+                if b.get("type") != "tool_result" or not isinstance(tid, str) or tid not in pending:
+                    continue
+                del pending[tid]
+                # Also an error result: "a pull request for branch … already exists: <url>"
+                # names the session's PR too.
+                content = b.get("content")
+                if isinstance(content, str):
+                    body = content
+                elif isinstance(content, list):
+                    body = "\n".join(c["text"] for c in content if isinstance(c, dict)
+                                     and c.get("type") == "text" and isinstance(c.get("text"), str))
+                else:
+                    continue
+                for url in pr_urls_in(body):
+                    if url not in urls:
+                        urls.append(url)
+                del urls[:-PR_URLS_MAX]
+
+
 class History:
     """Transcripts of sessions that may have ended: `projects/*/<sessionId>.jsonl` (top
     level only, not subagent dirs) changed within RETENTION_MS and started at a terminal.
@@ -651,6 +764,7 @@ class Collector:
         self.files = JsonFiles()
         self.transcripts = Transcripts(cfg.claude_dir / "projects")
         self.history = History(cfg.claude_dir / "projects")
+        self.pr_links = PrLinks()
         self.hooks = HookSpool(cfg.spool_dir)
         self.pid_domain = own_pid_domain()
         self.versions: set = set()
@@ -891,12 +1005,14 @@ class Collector:
                 continue
             rule, repo = mapped
             tail = TailInfo()
+            pr_urls: List[str] = []
             tpath = self.transcripts.path_for(t.id, t.cwd)
             if tpath is not None:
                 try:
                     tail = self.transcripts.read(tpath)
                 except OSError as e:
                     warnings.append(f"cannot read a transcript: {e.strerror}")
+                pr_urls = self.pr_links.for_session(tpath, warnings)
             hook = self.hooks.latest.get(t.id)
             last_activity = max(
                 [v for v in (tail.mtime_ms, t.session_status_at, t.job_updated_at,
@@ -954,7 +1070,10 @@ class Collector:
                 "contextHash": self.context_hash.get(t.id),
                 # The session says its PR is ready for a fresh-eyes review (DESIGN.md §9e).
                 "readyForReview": ready_for_review,
+                # PRs it (or one of its subagents) opened with `gh pr create` (DESIGN.md §9b).
+                "prUrls": pr_urls,
             })
+        self.pr_links.forget_unseen()
         alive_ids = {t.id for t in drafts.values() if t.alive}
         if self.cfg.context_dir is not None:
             self._prune_context({t["id"] for t in tasks}, warnings)

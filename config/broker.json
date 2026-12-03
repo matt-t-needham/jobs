@@ -1,5 +1,5 @@
 {
-  "_comment": "The jobs broker (broker/broker.py) and the daily tick (broker/tick.py). The broker is part of jobs.bix.computer, so aud is the jobs Access app's audience (the same ACCESS_AUD as the jobs container; an audience id, not a secret). The broker refuses to start while aud is empty. claudeBin and projectDirs are read by tick.py; claudeBin, contextDir, summariesDir and snapshotFile by summarize.py.",
+  "_comment": "The jobs broker (broker/broker.py) and the daily tick (broker/tick.py). The broker is part of jobs.bix.computer, so aud is the jobs Access app's audience (the same ACCESS_AUD as the jobs container; an audience id, not a secret). The broker refuses to start while aud is empty. claudeBin and projectDirs are read by tick.py; claudeBin, contextDir, summariesDir and snapshotFile by summarize.py; snapshotFile, repos and projectDirs also by the broker's review action (which PRs are a session's, and the local folder a review's checkout is cloned from).",
   "aud": "2dd71ec6247eb9a9dd2cba2000a3c3e919a89cbf1e819ab650cf3ce872353696",
   "team": "bixcomputer.cloudflareaccess.com",
   "stateDir": "~/jobs/broker",

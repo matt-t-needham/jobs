@@ -31,7 +31,7 @@ STATIC = Path(__file__).parent / "static"
 SNAPSHOT_KEYS = ("version", "machine", "site", "generatedAt", "claudeVersions", "projects", "tasks", "warnings")
 KEEPALIVE_SECONDS = 15
 # What the web joins onto each task and onto the view (DESIGN.md §9b).
-TASK_JOIN_KEYS = ("summary", "prs", "inbox", "review")
+TASK_JOIN_KEYS = ("summary", "prs", "inbox", "reviews")
 VIEW_JOIN_KEYS = ("cards", "prsError", "queue", "inboxError", "reviewsError")
 BROKER_CACHE_S = 60      # how long the broker's PR and todo lists are reused
 INBOX_CACHE_S = 3        # redirect states move on a session's tool calls, so look often
@@ -347,49 +347,66 @@ def inbox_view(rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 
 def pr_keys(task: Dict[str, Any]) -> List[str]:
-    """`owner/repo#n` of each of the session's PRs (joined by head branch)."""
+    """`owner/repo#n` of each of the session's PRs, as its card shows them."""
     items = (task.get("prs") or {}).get("items") or []
     return [k for k in (REVIEWS.key_of(p["url"]) for p in items if isinstance(p.get("url"), str)) if k]
 
 
+def _by_folder(prs: "BrokerList") -> Dict[str, Dict[str, Any]]:
+    return {r["folder"]: r for r in prs.items if isinstance(r.get("folder"), str)}
+
+
+def _by_key(prs: "BrokerList") -> Dict[str, Tuple[str, Dict[str, Any]]]:
+    """Every listed PR by its lower-cased `owner/repo#n`, with its repo."""
+    out: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    for r in prs.items:
+        repo = r.get("repo")
+        for p in r.get("prs") if isinstance(r.get("prs"), list) else []:
+            if isinstance(repo, str) and isinstance(p, dict) and isinstance(p.get("number"), int):
+                out[f"{repo}#{p['number']}".lower()] = (repo, p)
+    return out
+
+
 def board_pr_keys(tasks: List[Dict[str, Any]], prs: "BrokerList") -> List[str]:
-    """The PRs on the board: each session's, joined by head branch as its card shows them."""
-    by_folder = {r["folder"]: r for r in prs.items if isinstance(r.get("folder"), str)}
+    """The PRs on the board: each session's, as its card shows them."""
+    by_folder, by_key = _by_folder(prs), _by_key(prs)
     keys: List[str] = []
     for t in tasks:
         entry = by_folder.get(t["repo"]) if isinstance(t.get("repo"), str) else None
-        keys.extend(pr_keys({"prs": session_prs(t, entry)}))
+        keys.extend(pr_keys({"prs": session_prs(t, entry, by_key)}))
     return list(dict.fromkeys(keys))
 
 
-def review_view(task: Dict[str, Any], records: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The fresh-eyes review block of a session card (DESIGN.md §9e), or None when there's
-    nothing to show. A review of any of the session's PRs is shown. `action` is what the
-    card offers: "run" only when the session said it's ready for review, it has an open PR
-    and that PR has no review; "retry" in the same case when its review failed (a failed
-    run produced no review). A running or done review offers nothing: once per PR."""
-    items = (task.get("prs") or {}).get("items") or []
-    open_pr = next((p for p in items if p.get("state") == "OPEN" and p.get("url")), None)
-    open_key = REVIEWS.key_of(open_pr["url"]) if open_pr else None
-    open_rec = records.get(open_key) if open_key else None
-    action = None
-    if task.get("readyForReview") is True and open_key is not None:
-        if open_rec is None:
-            action = "run"
-        elif open_rec.get("state") == REVIEWS.FAILED:
-            action = "retry"
-    rec = open_rec or next((records[k] for k in pr_keys(task) if k in records), None)
-    if rec is None and action is None:
-        return None
-    out: Dict[str, Any] = {"action": action, "pr": open_pr.get("number") if open_pr else None,
-                           "state": None, "startedAt": None, "finishedAt": None, "findings": None,
-                           "error": None, "url": None}
-    if rec is not None:
-        out.update(state=rec.get("state") if rec.get("state") in REVIEWS.STATES else None,
-                   startedAt=_ms(rec.get("startedAt")), finishedAt=_ms(rec.get("finishedAt")),
-                   findings=rec.get("findings") if isinstance(rec.get("findings"), str) else None,
-                   error=str(rec["error"])[:300] if rec.get("error") else None,
-                   url=rec.get("url") if isinstance(rec.get("url"), str) and REVIEWS.key_of(rec["url"]) else None)
+def reviews_view(task: Dict[str, Any], records: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The fresh-eyes review block of a session card (DESIGN.md §9e): one entry per PR of
+    the session that has a review or offers one. `action` is what the card offers for that
+    PR: "run" only when the session said it's ready for review, the PR is open and has no
+    review; "retry" in the same case when its review failed (a failed run produced no
+    review). A running or done review offers nothing: once per PR. A PR whose state isn't
+    known (not in the broker's list) offers nothing either."""
+    out = []
+    for p in (task.get("prs") or {}).get("items") or []:
+        key = REVIEWS.key_of(p["url"]) if isinstance(p.get("url"), str) else None
+        if key is None:
+            continue
+        rec = records.get(key)
+        action = None
+        if task.get("readyForReview") is True and p.get("state") == "OPEN":
+            if rec is None:
+                action = "run"
+            elif rec.get("state") == REVIEWS.FAILED:
+                action = "retry"
+        if rec is None and action is None:
+            continue
+        entry: Dict[str, Any] = {"key": key, "pr": p.get("number"), "url": p["url"], "action": action,
+                                 "state": None, "startedAt": None, "finishedAt": None, "findings": None,
+                                 "error": None}
+        if rec is not None:
+            entry.update(state=rec.get("state") if rec.get("state") in REVIEWS.STATES else None,
+                         startedAt=_ms(rec.get("startedAt")), finishedAt=_ms(rec.get("finishedAt")),
+                         findings=rec.get("findings") if isinstance(rec.get("findings"), str) else None,
+                         error=str(rec["error"])[:300] if rec.get("error") else None)
+        out.append(entry)
     return out
 
 
@@ -398,26 +415,52 @@ def _repo_url(entry: Optional[Dict[str, Any]]) -> Optional[str]:
     return f"https://github.com/{repo}" if isinstance(repo, str) and REPO_RE.fullmatch(repo) else None
 
 
-def _pr(pr: Dict[str, Any]) -> Dict[str, Any]:
+def _pr(pr: Dict[str, Any], repo: Any) -> Dict[str, Any]:
     url = pr.get("url")
     return {"number": pr.get("number") if isinstance(pr.get("number"), int) else None,
             "title": str(pr.get("title") or "")[:200],
             "url": url if isinstance(url, str) and url.startswith("https://github.com/") else None,
             "state": pr.get("state") if pr.get("state") in ("OPEN", "MERGED", "CLOSED") else None,
             "draft": pr.get("draft") is True, "branch": str(pr.get("branch") or "")[:120],
-            "updatedAt": _ms(pr.get("updatedAt"))}
+            "updatedAt": _ms(pr.get("updatedAt")),
+            "repo": repo if isinstance(repo, str) and REPO_RE.fullmatch(repo) else None}
 
 
-def session_prs(task: Dict[str, Any], entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The session's repo and its PRs: those whose head branch is the session's branch,
-    open and merged alike (a merged PR keeps its card). None when the folder has no repo."""
-    if entry is None:
-        return None
+def session_prs(task: Dict[str, Any], entry: Optional[Dict[str, Any]],
+                by_key: Dict[str, Tuple[str, Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """The session's repo and its PRs (DESIGN.md §9b): those of its folder's repo whose head
+    branch is the session's branch, then those it or its subagents opened (`prUrls`, newest
+    first), in any repo. Open and merged alike: a merged PR keeps its card. A PR the
+    broker's list doesn't have (a repo that isn't configured, or one merged long ago) is
+    still shown, as a link whose state isn't known. None when the folder has no repo and
+    the session opened no PR."""
+    items: List[Dict[str, Any]] = []
+    seen = set()
     branch = task.get("branch")
-    prs = entry.get("prs") if isinstance(entry.get("prs"), list) else []
-    items = [_pr(p) for p in prs if isinstance(p, dict) and branch and p.get("branch") == branch]
-    return {"repo": entry.get("repo"), "url": _repo_url(entry),
-            "error": str(entry["error"])[:200] if entry.get("error") else None, "items": items}
+    if entry is not None and branch:
+        for p in entry.get("prs") if isinstance(entry.get("prs"), list) else []:
+            if isinstance(p, dict) and p.get("branch") == branch:
+                items.append(_pr(p, entry.get("repo")))
+    for it in items:
+        key = REVIEWS.key_of(it["url"]) if it["url"] else None
+        if key:
+            seen.add(key.lower())
+    urls = task.get("prUrls") if isinstance(task.get("prUrls"), list) else []
+    for url in reversed(urls):
+        key = REVIEWS.key_of(url) if isinstance(url, str) else None
+        if key is None or key.lower() in seen:
+            continue
+        seen.add(key.lower())
+        hit = by_key.get(key.lower())
+        if hit is not None:
+            items.append(_pr(hit[1], hit[0]))
+        else:
+            repo, number = key.rsplit("#", 1)
+            items.append(_pr({"number": int(number), "url": url}, repo))
+    if entry is None and not items:
+        return None
+    return {"repo": entry.get("repo") if entry else None, "url": _repo_url(entry),
+            "error": str(entry["error"])[:200] if entry and entry.get("error") else None, "items": items}
 
 
 def queue_view(tasks: List[Dict[str, Any]], sorts: Dict[str, Dict[str, Any]],
@@ -467,15 +510,15 @@ def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
            reviews: Optional[BrokerLookup] = None) -> Dict[str, Any]:
     """The view plus each task's summary, PRs, redirects and review, one card per project,
     and the queue."""
-    by_folder = {r["folder"]: r for r in prs.items if isinstance(r.get("folder"), str)}
+    by_folder, by_key = _by_folder(prs), _by_key(prs)
     tasks = []
     cards: Dict[str, Dict[str, Any]] = {}
     for t in base["tasks"]:
         entry = by_folder.get(t["repo"]) if isinstance(t.get("repo"), str) else None
         t = dict(t, summary=summary_view(sessions.get(t.get("id")), t.get("contextHash")),
-                 prs=session_prs(t, entry),
+                 prs=session_prs(t, entry, by_key),
                  inbox=inbox_view(inboxes.by_id.get(t.get("id"))) if inboxes else None)
-        t["review"] = review_view(t, reviews.by_id if reviews else {})
+        t["reviews"] = reviews_view(t, reviews.by_id if reviews else {})
         tasks.append(t)
         key = summarize.project_key(t)
         if key is None:
@@ -504,7 +547,8 @@ def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
 # broker action is added here and in the broker's own dispatch table.
 # `inbox` and `reviews` aren't here: the web asks for them itself, for what's on the board.
 BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs", "redirect", "review")
-BROKER_FIELDS = ("project", "todoId", "expected", "to", "expectedText", "text", "why", "notes", "sessionId")
+BROKER_FIELDS = ("project", "todoId", "expected", "to", "expectedText", "text", "why", "notes", "sessionId",
+                 "pr")
 
 
 def broker_call(socket_path: str, req: Dict[str, Any]) -> Dict[str, Any]:

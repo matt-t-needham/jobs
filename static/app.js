@@ -76,6 +76,7 @@ function selectedId() {
 function prState(pr) {
   if (pr.state === "MERGED") return "merged";
   if (pr.state === "CLOSED") return "closed";
+  if (pr.state !== "OPEN") return "state unknown";
   return pr.draft ? "draft" : "open";
 }
 
@@ -357,24 +358,29 @@ function progressBlock(p) {
   return block("Progress", [head, list]);
 }
 
-function prList(prs) {
+// `home`: the session's own repo; a PR in another repo is named with its repo.
+function prList(prs, home) {
   return prs.map((pr) => {
     const d = el("div", "turn");
-    const title = "#" + pr.number + " " + pr.title;
+    const num = (pr.repo && pr.repo !== home ? pr.repo : "") + "#" + pr.number;
+    const title = pr.title ? num + " " + pr.title : num;
     d.append(pr.url ? outLink("pr-link", title, pr.url) : el("span", null, title));
     d.append(joined([el("span", null, prState(pr)), el("span", "mono", pr.branch), ago(pr.updatedAt)]));
     return d;
   });
 }
 
-// The session's PRs: its repo's PRs whose head branch is the session's branch.
+// The session's PRs: its repo's PRs whose head branch is the session's branch, and the
+// PRs it or its subagents opened (in any repo).
 function sessionPrNodes(t) {
-  if (state.prsError) return [el("p", "notice", "Pull requests unavailable: " + state.prsError)];
-  if (!t.prs) return [muted("No GitHub repo is configured for this folder.")];
-  if (t.prs.error) return [el("p", "notice", "Pull requests: " + t.prs.error)];
-  if (!t.branch) return [muted("No branch known, so no pull requests to match.")];
-  if (!t.prs.items.length) return [muted("None from this branch (open, or merged in the last 14 days).")];
-  return prList(t.prs.items);
+  const nodes = [];
+  if (state.prsError) nodes.push(el("p", "notice", "Pull requests unavailable: " + state.prsError));
+  else if (t.prs && t.prs.error) nodes.push(el("p", "notice", "Pull requests: " + t.prs.error));
+  if (t.prs && t.prs.items.length) return nodes.concat(prList(t.prs.items, t.prs.repo));
+  if (nodes.length) return nodes;
+  if (!t.prs) return [muted("No GitHub repo is configured for this folder, and the session opened no PR.")];
+  if (!t.branch) return [muted("No branch known, and the session opened no PR.")];
+  return [muted("None from this branch (open, or merged in the last 14 days), and the session opened none.")];
 }
 
 function kv(label, value) {
@@ -414,7 +420,7 @@ function viewport(t) {
   v.append(block("Goal", [t.goal ? el("p", "v-text", t.goal) : muted("Not known yet.")]));
   if (t.progress) v.append(progressBlock(t.progress));
   v.append(block("Pull requests", sessionPrNodes(t)));
-  if (t.review) v.append(block("Fresh-eyes review", reviewNodes(t)));
+  if (t.reviews && t.reviews.length) v.append(block("Fresh-eyes review", reviewNodes(t)));
 
   const where = [kv("Folder", el("span", "mono", t.folder || "unknown"))];
   if (t.prs && t.prs.url) where.push(kv("Repo", outLink("repo-link mono", t.prs.repo, t.prs.url)));
@@ -424,8 +430,9 @@ function viewport(t) {
 }
 
 // ---------------------------------------------------------------- Fresh-eyes review
-// (DESIGN.md §9e.) Offered only when the session said its work is ready and its open PR has
-// no review: the click is Matt's go-ahead, and the broker checks it all again. Once per PR:
+// (DESIGN.md §9e.) Offered for each of the session's open PRs that has no review, only when
+// the session said its work is ready: the click is Matt's go-ahead, and the broker checks it
+// all again. Once per PR:
 // a running or done review offers nothing more; a failed one produced no review, so it may
 // be retried. The findings are shown exactly as returned, as plain text.
 
@@ -434,49 +441,54 @@ const REVIEW_STATES = {
   done: { mark: "done", label: "Reviewed" },
   failed: { mark: "dead", label: "Failed" },
 };
-const reviewMsgs = new Map();   // session id -> the broker's last refusal
+const reviewMsgs = new Map();   // session id + PR key -> the broker's last refusal
 const reviewSending = new Set();
 
-async function startReview(t) {
-  const pr = t.review.pr ? "PR #" + t.review.pr : "this session's PR";
-  if (!window.confirm("Run a fresh-eyes review of " + pr + "? It runs once per PR, on Opus, with two reviewer agents.")) return;
-  reviewSending.add(t.id);
-  reviewMsgs.delete(t.id);
+async function startReview(t, r) {
+  const id = t.id + " " + r.key;
+  if (!window.confirm("Run a fresh-eyes review of " + r.key + "? It runs once per PR, on Opus, with two reviewer agents.")) return;
+  reviewSending.add(id);
+  reviewMsgs.delete(id);
   renderView();
   try {
-    await api("review", { sessionId: t.id });
+    await api("review", { sessionId: t.id, pr: r.key });
   } catch (err) {
-    reviewMsgs.set(t.id, "Not started: " + err.message.replace(/^not started: /, ""));
+    reviewMsgs.set(id, "Not started: " + err.message.replace(/^not started: /, ""));
   } finally {
-    reviewSending.delete(t.id);
+    reviewSending.delete(id);
     renderView();
   }
 }
 
 function reviewNodes(t) {
-  const r = t.review;
   const nodes = [];
   if (state.reviewsError) nodes.push(el("p", "notice", "Review states may be out of date: " + state.reviewsError));
-  const st = REVIEW_STATES[r.state];
-  if (st) {
-    const line = el("p", "v-status");
-    const when = r.state === "running" ? "started " + ago(r.startedAt) : ago(r.finishedAt);
-    line.append(mark(st.mark, "review " + r.state), el("span", null, st.label + (when ? " " + when : "")));
-    nodes.push(line);
+  const many = t.reviews.length > 1;
+  for (const r of t.reviews) {
+    const id = t.id + " " + r.key;
+    if (many) nodes.push(el("p", "bix-label", r.key));
+    const st = REVIEW_STATES[r.state];
+    if (st) {
+      const line = el("p", "v-status");
+      const when = r.state === "running" ? "started " + ago(r.startedAt) : ago(r.finishedAt);
+      line.append(mark(st.mark, "review " + r.state), el("span", null, st.label + (when ? " " + when : "")));
+      nodes.push(line);
+    }
+    if (r.state === "failed") {
+      nodes.push(el("p", "notice", "Review failed: " + (r.error || "no reason given") + ". A failed run produced no review, so it can be run again."));
+    }
+    if (r.state === "done") nodes.push(el("p", "turn-text", r.findings || "The review returned no text."));
+    if (r.action) {
+      if (!r.state) nodes.push(muted("The session says its work is finished. One review per PR, within the usage limits."));
+      const label = r.action === "retry" ? "Retry review" : "Run fresh-eyes review";
+      const b = button(many ? label + " of #" + r.pr : label, "btn", () => startReview(t, r));
+      b.disabled = reviewSending.has(id);
+      const row = el("div", "actions");
+      row.append(b);
+      nodes.push(row);
+    }
+    if (reviewMsgs.has(id)) nodes.push(el("p", "notice form-msg", reviewMsgs.get(id)));
   }
-  if (r.state === "failed") {
-    nodes.push(el("p", "notice", "Review failed: " + (r.error || "no reason given") + ". A failed run produced no review, so it can be run again."));
-  }
-  if (r.state === "done") nodes.push(el("p", "turn-text", r.findings || "The review returned no text."));
-  if (r.action) {
-    if (!r.state) nodes.push(muted("The session says its work is finished. One review per PR, within the usage limits."));
-    const b = button(r.action === "retry" ? "Retry review" : "Run fresh-eyes review", "btn", () => startReview(t));
-    b.disabled = reviewSending.has(t.id);
-    const row = el("div", "actions");
-    row.append(b);
-    nodes.push(row);
-  }
-  if (reviewMsgs.has(t.id)) nodes.push(el("p", "notice form-msg", reviewMsgs.get(t.id)));
   return nodes;
 }
 
