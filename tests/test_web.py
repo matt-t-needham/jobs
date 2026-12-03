@@ -198,8 +198,37 @@ def test_broker_proxy_forwards_only_known_fields_and_the_visitors_token(local, m
 def test_broker_proxy_refuses_actions_it_doesnt_forward(local, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
     c = client(web.Store())
-    for action in ("send", "take_over", "approval_request"):
+    for action in ("send", "take_over", "approval_request", "inbox"):
         assert c.post(f"/api/broker/{action}", json={}).status_code == 404
+
+
+def test_a_redirect_shows_on_its_session_at_once(local, monkeypatch):
+    """The inbox list is cached, but a redirect through the page asks again, so the card
+    shows the new message as queued on the very next state."""
+    monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
+    sid = "0b6c3a52-2f4e-4c1e-9d47-5d1c9a7e8f01"
+    queued = []
+
+    def fake(socket_path, req):
+        if req["action"] == "redirect":
+            queued.append({"id": "m1", "at": 1, "text": req["text"], "state": "queued",
+                           "deliveredAt": None, "via": None, "ackedAt": None})
+            return {"ok": True, "messageId": "m1", "state": "queued"}
+        if req["action"] == "inbox":
+            assert req["sessionIds"] == [sid]
+            return {"ok": True, "sessions": [{"sessionId": sid, "messages": list(queued), "error": None}]
+                    if queued else []}
+        return {"ok": True, "repos": [], "projects": []}
+
+    monkeypatch.setattr(web, "broker_call", fake)
+    store = web.Store()
+    store.set(snap(tasks=[{k: None for k in collector.TASK_KEYS} | {"id": sid, "status": "idle"}]))
+    c = client(store)
+    assert c.get("/api/state").json()["tasks"][0]["inbox"] is None
+    r = c.post("/api/broker/redirect", json={"sessionId": sid, "text": "switch to plan B"})
+    assert r.status_code == 200
+    inbox = c.get("/api/state").json()["tasks"][0]["inbox"]
+    assert [(m["text"], m["state"]) for m in inbox["messages"]] == [("switch to plan B", "queued")]
 
 
 def test_no_snapshot_yet(local):

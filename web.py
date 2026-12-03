@@ -30,11 +30,14 @@ STATIC = Path(__file__).parent / "static"
 SNAPSHOT_KEYS = ("version", "machine", "site", "generatedAt", "claudeVersions", "projects", "tasks", "warnings")
 KEEPALIVE_SECONDS = 15
 # What the web joins onto each task and onto the view (DESIGN.md §9b).
-TASK_JOIN_KEYS = ("summary", "prs")
-VIEW_JOIN_KEYS = ("cards", "prsError", "queue")
+TASK_JOIN_KEYS = ("summary", "prs", "inbox")
+VIEW_JOIN_KEYS = ("cards", "prsError", "queue", "inboxError")
 BROKER_CACHE_S = 60      # how long the broker's PR and todo lists are reused
+INBOX_CACHE_S = 3        # redirect states move on a session's tool calls, so look often
 SUMMARY_RELOAD_S = 2     # how often the summaries directory is looked at again
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+SESSION_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+INBOX_MAX_SESSIONS = 300   # the broker's own cap (broker.INBOX_MAX_SESSIONS)
 
 CSP = "; ".join([
     "default-src 'none'",
@@ -281,6 +284,55 @@ class BrokerList:
             self.items, self.error = [], str(resp.get("error") or f"the broker sent no {self.action} list")[:200]
 
 
+class Inboxes:
+    """The redirect inboxes of the sessions on the board (broker `inbox`), reused for
+    INBOX_CACHE_S and asked again at once after a redirect. Keyed by session id."""
+
+    def __init__(self, socket_path: str) -> None:
+        self.socket_path = socket_path
+        self.by_session: Dict[str, Dict[str, Any]] = {}
+        self.error: Optional[str] = None
+        self._at = float("-inf")
+        self._busy = False
+
+    def expire(self) -> None:
+        self._at = float("-inf")
+
+    async def ensure(self, token: str, session_ids: List[str]) -> None:
+        if not self.socket_path or self._busy or time.monotonic() - self._at < INBOX_CACHE_S:
+            return
+        if not session_ids:
+            self.by_session, self.error = {}, None
+            return
+        self._busy = True
+        try:
+            resp = await asyncio.to_thread(broker_call, self.socket_path, {
+                "action": "inbox", "token": token, "sessionIds": session_ids[:INBOX_MAX_SESSIONS]})
+        finally:
+            self._busy = False
+        self._at = time.monotonic()
+        rows = resp.get("sessions")
+        if resp.get("ok") and isinstance(rows, list):
+            self.by_session = {r["sessionId"]: r for r in rows
+                               if isinstance(r, dict) and isinstance(r.get("sessionId"), str)}
+            self.error = None
+        else:
+            # Keep the last answer on show, but say it may be stale: never an empty inbox
+            # passed off as one where nothing is waiting.
+            self.error = str(resp.get("error") or "the broker sent no inbox list")[:200]
+
+
+
+def inbox_view(rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not rec:
+        return None
+    msgs = []
+    for m in rec.get("messages") or []:
+        if isinstance(m, dict) and isinstance(m.get("id"), str) and isinstance(m.get("text"), str):
+            msgs.append({k: m.get(k) for k in ("id", "at", "text", "state", "deliveredAt", "via", "ackedAt")})
+    return {"messages": msgs, "error": rec.get("error") if isinstance(rec.get("error"), str) else None}
+
+
 def _repo_url(entry: Optional[Dict[str, Any]]) -> Optional[str]:
     repo = entry.get("repo") if entry else None
     return f"https://github.com/{repo}" if isinstance(repo, str) and REPO_RE.fullmatch(repo) else None
@@ -351,15 +403,16 @@ def queue_view(tasks: List[Dict[str, Any]], sorts: Dict[str, Dict[str, Any]],
 def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
            projects: Dict[str, Dict[str, Any]], prs: BrokerList,
            sorts: Optional[Dict[str, Dict[str, Any]]] = None,
-           todos: Optional[BrokerList] = None) -> Dict[str, Any]:
-    """The view plus each task's summary and PRs, one card per project, and the queue."""
+           todos: Optional[BrokerList] = None, inboxes: Optional[Inboxes] = None) -> Dict[str, Any]:
+    """The view plus each task's summary, PRs and redirects, one card per project, and the queue."""
     by_folder = {r["folder"]: r for r in prs.items if isinstance(r.get("folder"), str)}
     tasks = []
     cards: Dict[str, Dict[str, Any]] = {}
     for t in base["tasks"]:
         entry = by_folder.get(t["repo"]) if isinstance(t.get("repo"), str) else None
         t = dict(t, summary=summary_view(sessions.get(t.get("id")), t.get("contextHash")),
-                 prs=session_prs(t, entry))
+                 prs=session_prs(t, entry),
+                 inbox=inbox_view(inboxes.by_session.get(t.get("id"))) if inboxes else None)
         tasks.append(t)
         key = summarize.project_key(t)
         if key is None:
@@ -379,13 +432,15 @@ def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
                 if sid in sessions and sessions[sid].get("ok") is True}
         card["summary"] = summary_view(projects.get(key), summarize.rollup_hash(good) if good else None)
     return dict(base, tasks=tasks, cards=list(cards.values()), prsError=prs.error,
-                queue=queue_view(tasks, sorts or {}, todos))
+                queue=queue_view(tasks, sorts or {}, todos),
+                inboxError=inboxes.error if inboxes else None)
 
 
 # What the page may ask the broker, and the request fields that go through. A new
 # broker action is added here and in the broker's own dispatch table.
-BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs")
-BROKER_FIELDS = ("project", "todoId", "expected", "to", "expectedText", "text", "why", "notes")
+# `inbox` isn't here: the web asks for it itself, for the sessions on the board.
+BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs", "redirect")
+BROKER_FIELDS = ("project", "todoId", "expected", "to", "expectedText", "text", "why", "notes", "sessionId")
 
 
 def broker_call(socket_path: str, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -425,15 +480,20 @@ def create_app(store: Store) -> FastAPI:
                               missing_ok=True)
     prs = BrokerList(config.BROKER_SOCKET, "prs", "repos")
     todos = BrokerList(config.BROKER_SOCKET, "todos", "projects")
+    inboxes = Inboxes(config.BROKER_SOCKET)
 
     def current() -> Dict[str, Any]:
         sessions, projects = summaries.load()
         sorts, _ = sort_files.load()
-        return joined(view(store.get(), time.time()), sessions, projects, prs, sorts, todos)
+        return joined(view(store.get(), time.time()), sessions, projects, prs, sorts, todos, inboxes)
 
     async def refresh(visitor: str) -> None:
         await prs.ensure(visitor)
         await todos.ensure(visitor)
+        # The broker refuses a list with anything but session UUIDs in it.
+        ids = [t["id"] for t in view(store.get(), time.time())["tasks"]
+               if isinstance(t.get("id"), str) and SESSION_UUID.fullmatch(t["id"])]
+        await inboxes.ensure(visitor, ids)
 
     def token(request: Request) -> str:
         return request.headers.get("cf-access-jwt-assertion", "")
@@ -486,6 +546,8 @@ def create_app(store: Store) -> FastAPI:
         resp = await asyncio.to_thread(broker_call, config.BROKER_SOCKET, req)
         if action.startswith("todo_"):
             todos.expire()   # the queue's not-ready todos follow a write at once
+        if action == "redirect":
+            inboxes.expire()   # the card shows the new message as queued on the next push
         status = resp.pop("status", 200) if not resp.get("ok") else 200
         return JSONResponse(resp, status_code=status, headers={"Cache-Control": "no-store"})
 
