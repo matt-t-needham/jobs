@@ -901,9 +901,14 @@ class Collector:
             status, needs = self._status(t, hook, last_activity, now, tail.mtime_ms)
             card = self._card(t.id, now, warnings)
             # The session said it's waiting for the person: that beats our guess.
-            if card and card["blocked"] and card["blocked"]["on"] == "you" \
-                    and status in ("working", "idle", "stalled"):
-                status, needs = "needs-you", card["blocked"]["why"]
+            card_blocked = card["blocked"] if card else None
+            if card_blocked and card_blocked["on"] == "you" and status in ("working", "idle", "stalled"):
+                status, needs = "needs-you", card_blocked["why"]
+            elif card_blocked and card_blocked["on"] != "you" and status == "needs-you":
+                # The process itself is waiting (a permission prompt, a blocked job, a
+                # notification): that's on the person, whatever the card last said it was
+                # waiting for (ci, a deploy), so the card doesn't name the blocker.
+                card_blocked = None
             age = now - (last_activity or t.session_updated_at or now)
             if status == "dead" and age > self.cfg.dead_hide_minutes * 60_000:
                 status = "done"  # a crash is news for a while; after that it's one more ended task
@@ -939,7 +944,7 @@ class Collector:
                 "goal": (card and card["goal"]) or text(job.get("name"), "goal")
                         or text(tail.title, "goal") or text(tail.goal, "goal"),
                 "now": (card and card["now"]) or text(job.get("detail"), "now") or text(tail.now, "now"),
-                "blocked": (card and card["blocked"]) or blocked_view(status, needs),
+                "blocked": card_blocked or blocked_view(status, needs),
                 "progress": progress_view(card["steps"]) if card else None,
                 "folder": folder_label(t.cwd, rule.root),
                 # Which slice the summaries should be of (None: no slice written).

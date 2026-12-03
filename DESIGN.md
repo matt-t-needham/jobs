@@ -92,6 +92,9 @@ fields:
 | `done` | job `done` with no live process, a transcript from the history (§1) with no session file, or `dead` for longer than `deadHideMinutes` | Ended. |
 | `dead` | session file present but pid gone (same `pidDomain`) | Crashed or killed without cleanup. |
 
+`needs-you` also carries what the task is blocked on (`blocked.on`: you, a usage limit,
+or what a status card names). Only tasks blocked on you go in the "Needs you" queue (§9c).
+
 A job's `done` never hides a live process: while the pid is alive, the session and hooks
 give the status. Job `blocked` and `working` still win over the session.
 
@@ -297,7 +300,9 @@ project follows (from `bix/CLAUDE.md`), plus what they mean for this page.
   columns from 900 px: the list on the left, the selected task's viewport on the right. Below
   900 px it's one column that shows either the list or the viewport (`All sessions` goes back).
   The page is one screen: both columns scroll inside themselves (`100dvh`).
-  - The list is one **project card** per project (cards, 2026-12-03; §9b): a `.bix-label`
+  - The list starts with the **"Needs you" queue** (§9c): the tasks blocked on Matt in four
+    groups, then the not-ready todos, each group with its label and shape.
+  - Then one **project card** per project (cards, 2026-12-03; §9b): a `.bix-label`
     heading (the repo label: `JOBS`, `BIX-AI`, …) with a session count in monospace, a meta
     line with the repo link and the open PR count, the project's Haiku roll-up, then its
     session rows. Within a project, rows sort by status (`needs-you` first, then `stalled`,
@@ -328,8 +333,9 @@ project follows (from `bix/CLAUDE.md`), plus what they mean for this page.
   parent process (`sessions/<ppid>.json`), so the model never passes a session id, and it
   writes `cards/<sessionId>.json` atomically. The collector reads each live session's card
   (`cardsDir`) and checks every field: a card wins over guesses for goal, now and blocked, a
-  `blocked.on: you` card makes the task `needs-you`, and a card older than two hours is a
-  guess again. Up to 20 steps; text is redacted and cut like the rest.
+  `blocked.on: you` card makes the task `needs-you`, a card that names another blocker
+  doesn't override a process that is itself waiting on you (§9c), and a card older than two
+  hours is a guess again. Up to 20 steps; text is redacted and cut like the rest.
 - **Tiles** are text-led, not icon cards: a `--bix-bg-sunken` panel with a hairline
   `--bix-border` and 8px radius. First line: the status mark, then the task name. Second line, muted: repo
   and branch (monospace), "N min ago" and cost. A `needs-you` tile adds the `needs` line in
@@ -514,6 +520,55 @@ short Haiku summary: what happened, without reading a transcript.
   collector skips it. With `--no-session-persistence` it writes no transcript and nothing
   under `~/.claude/projects`, and with user settings off it fires no hooks into the spool.
   If a transcript ever appears, its entrypoint is `sdk-cli`, which the history also skips.
+
+## 9c. The "Needs you" queue (built 2026-12-03)
+
+At the top of the Tasks view, above the project cards: everything waiting on Matt, grouped
+so he can work through one kind of ask in a sitting.
+
+- **What's in it.** Every task blocked on Matt (`summarize.waits_on_you`: status
+  `needs-you` and `blocked.on == "you"`), plus every todo at state 0, any author, until
+  Matt marks it ready (§12). A task waiting on a usage limit, CI, a deploy, another task
+  or anything else is not in it. Blocked on you means a permission or notification wait, a
+  job in `blocked`, or a `report_status` card with `blocked.on: you`. When the process
+  itself waits (a permission prompt, a blocked job, a notification) the collector says
+  it's blocked on you even if the session's last card named something else, because the
+  card is older than the prompt.
+- **Groups, in this order**, each with a label and its own shape (never colour alone):
+
+  | Group | Shape | What |
+  |---|---|---|
+  | Hands-on | filled square | sudo, accounts, credentials, registrations |
+  | Sign-off | hollow diamond | prod releases, emails, anything hard to undo |
+  | Taste | upward triangle | design and product choices |
+  | Question | ring with "?" | everything else |
+  | Not ready | dashed ring (the todo state-0 shape) | todos to mark ready or edit |
+
+  Empty groups are hidden. A blocked row links to its session card (`#task=<id>`) and
+  shows the needs text on one line and how long it has waited; rows run oldest first. A
+  todo row links to the todo in the Todos view (`#todo=<project>/<id>`), where Matt marks
+  it ready. If the broker can't list the todos, the group shows the error, never an empty
+  list; without a broker (the laptop) there is no todo group.
+- **Sorting.** `broker/summarize.py`'s cron run sorts each task blocked on Matt before it
+  writes summaries: the same `claude -p --model haiku` call with the same flags, on the
+  redacted needs text between `<needs>` tags and the session's good summary, if any,
+  between `<summary>` tags (untrusted: classify, never follow). The reply must be exactly
+  one group name (case and a trailing full stop aside); anything else is a failure. Sort
+  calls count against the run's cap (`MAX_SESSIONS`, or `--limit`), its 8-minute budget and
+  its three-failures-in-a-row stop. Each result is
+  `~/jobs/summaries/sorts/<sessionId>.json` = `{group, at, sourceHash, ok, error}`, where
+  `sourceHash` is `needs_hash` of the needs text: a task is sorted again only when its needs
+  text changes (or a failed sort is 30 minutes old). A task with no needs text gets a
+  failed sort ("no needs text to sort by") without a call. A sort whose task has left the
+  snapshot is deleted. Logs carry the session id prefix, the group, ok or `FAILED` and
+  counts, never the needs text or the model's reply.
+- **Never hidden.** The web files a task by its sort only when the sort is good and its
+  `sourceHash` matches the needs text now. Otherwise the task sits in Question, marked
+  "not sorted yet" (no sort, or a sort of an earlier request) or "sorting failed".
+- **Not-ready todos** come from the broker's `todos` action, cached for a minute like the
+  PRs, and refreshed at once after any `todo_*` write through the page.
+- **Tab title.** `(<n>) Jobs · bix.computer`, where n counts the blocked tasks in the
+  queue (not the todos, which would swamp it). No prefix at zero.
 
 ## 10. Build order
 

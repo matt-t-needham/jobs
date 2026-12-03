@@ -31,8 +31,8 @@ SNAPSHOT_KEYS = ("version", "machine", "site", "generatedAt", "claudeVersions", 
 KEEPALIVE_SECONDS = 15
 # What the web joins onto each task and onto the view (DESIGN.md §9b).
 TASK_JOIN_KEYS = ("summary", "prs")
-VIEW_JOIN_KEYS = ("cards", "prsError")
-PR_CACHE_S = 60          # how long the broker's PR list is reused
+VIEW_JOIN_KEYS = ("cards", "prsError", "queue")
+BROKER_CACHE_S = 60      # how long the broker's PR and todo lists are reused
 SUMMARY_RELOAD_S = 2     # how often the summaries directory is looked at again
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -161,8 +161,9 @@ class SummaryFiles:
     """The summaries directory, looked at again at most every SUMMARY_RELOAD_S, and each
     file re-read only when it changed. Session summaries by id, project roll-ups by key."""
 
-    def __init__(self, path: Optional[Path]) -> None:
+    def __init__(self, path: Optional[Path], missing_ok: bool = False) -> None:
         self.path = path
+        self.missing_ok = missing_ok   # a directory summarize.py hasn't made yet is empty
         self._lock = threading.Lock()
         self._files: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
         self._loaded = float("-inf")
@@ -191,6 +192,10 @@ class SummaryFiles:
         problem: Optional[str] = None
         try:
             names = [n for n in os.listdir(self.path) if n.endswith(".json") and not n.startswith(".")]
+        except FileNotFoundError as e:
+            names = []
+            if not self.missing_ok:
+                problem = f"summaries directory unreadable: {e.strerror}"
         except OSError as e:
             names, problem = [], f"summaries directory unreadable: {e.strerror}"
         kept: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
@@ -240,32 +245,40 @@ def summary_view(rec: Optional[Dict[str, Any]], current: Optional[str]) -> Dict[
     return out
 
 
-class PrCache:
-    """The broker's PR list, reused for PR_CACHE_S. The broker checks the Access JWT on
-    every action, so a refresh carries the token of the request that triggered it."""
+class BrokerList:
+    """One of the broker's lists (`prs` → repos, `todos` → projects), reused for
+    BROKER_CACHE_S. The broker checks the Access JWT on every action, so a refresh carries
+    the token of the request that triggered it. `loaded` is False until the first answer,
+    so nothing is shown as empty before the broker was asked."""
 
-    def __init__(self, socket_path: str) -> None:
-        self.socket_path = socket_path
-        self.repos: List[Dict[str, Any]] = []
+    def __init__(self, socket_path: str, action: str, key: str) -> None:
+        self.socket_path, self.action, self.key = socket_path, action, key
+        self.items: List[Dict[str, Any]] = []
         self.error: Optional[str] = None
+        self.loaded = False
         self._at = float("-inf")
         self._busy = False
 
+    def expire(self) -> None:
+        """Ask again on the next request (after a write that changed the list)."""
+        self._at = float("-inf")
+
     async def ensure(self, token: str) -> None:
-        if not self.socket_path or self._busy or time.monotonic() - self._at < PR_CACHE_S:
+        if not self.socket_path or self._busy or time.monotonic() - self._at < BROKER_CACHE_S:
             return
         self._busy = True
         try:
-            resp = await asyncio.to_thread(broker_call, self.socket_path, {"action": "prs", "token": token})
+            resp = await asyncio.to_thread(broker_call, self.socket_path, {"action": self.action, "token": token})
         finally:
             self._busy = False
         self._at = time.monotonic()
-        repos = resp.get("repos")
-        if resp.get("ok") and isinstance(repos, list):
-            self.repos, self.error = [r for r in repos if isinstance(r, dict)], None
+        self.loaded = True
+        items = resp.get(self.key)
+        if resp.get("ok") and isinstance(items, list):
+            self.items, self.error = [r for r in items if isinstance(r, dict)], None
         else:
-            # No list at all: say why, rather than showing no PRs as if there were none.
-            self.repos, self.error = [], str(resp.get("error") or "the broker sent no PR list")[:200]
+            # No list at all: say why, rather than showing an empty list as if there were none.
+            self.items, self.error = [], str(resp.get("error") or f"the broker sent no {self.action} list")[:200]
 
 
 def _repo_url(entry: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -295,10 +308,52 @@ def session_prs(task: Dict[str, Any], entry: Optional[Dict[str, Any]]) -> Option
             "error": str(entry["error"])[:200] if entry.get("error") else None, "items": items}
 
 
+def queue_view(tasks: List[Dict[str, Any]], sorts: Dict[str, Dict[str, Any]],
+               todos: Optional[BrokerList]) -> Dict[str, Any]:
+    """The "Needs you" queue (DESIGN.md §9c): every task blocked on Matt, in the group
+    summarize.py sorted it into, and every not-ready todo. A task with no sort of its
+    current needs text, or a failed one, is still listed: in "question", marked
+    `unsorted` or `failed`, never dropped."""
+    blocked = []
+    for t in tasks:
+        if not summarize.waits_on_you(t):
+            continue
+        needs = summarize.needs_text(t)
+        rec = sorts.get(t.get("id"))
+        group, sort, error = "question", "unsorted", None
+        if rec is not None and rec.get("sourceHash") == summarize.needs_hash(needs):
+            if rec.get("ok") is True and rec.get("group") in summarize.GROUPS:
+                group, sort = rec["group"], "sorted"
+            else:
+                sort, error = "failed", str(rec.get("error") or "the sort is unreadable")[:200]
+        blocked.append({"id": t.get("id"), "name": t.get("name"), "needs": needs,
+                        "since": t.get("lastActivityAt"), "group": group, "sort": sort, "error": error})
+    blocked.sort(key=lambda b: b["since"] or 0)   # oldest wait first
+    out: Dict[str, Any] = {"blocked": blocked, "todos": None, "todosError": None}
+    if todos is not None and todos.loaded:
+        if todos.error:
+            out["todosError"] = todos.error
+        else:
+            items, errors = [], []
+            for p in todos.items:
+                name = p.get("name")
+                if p.get("error"):
+                    errors.append(f"{name}: {str(p['error'])[:200]}")
+                for it in p.get("items") or []:
+                    if isinstance(it, dict) and it.get("state") == 0:
+                        items.append({"project": name, "id": it.get("id"), "text": it.get("text"),
+                                      "author": it.get("author")})
+            out["todos"] = items
+            out["todosError"] = "; ".join(errors) or None
+    return out
+
+
 def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
-           projects: Dict[str, Dict[str, Any]], prs: PrCache) -> Dict[str, Any]:
-    """The view plus each task's summary and PRs, and one card per project."""
-    by_folder = {r["folder"]: r for r in prs.repos if isinstance(r.get("folder"), str)}
+           projects: Dict[str, Dict[str, Any]], prs: BrokerList,
+           sorts: Optional[Dict[str, Dict[str, Any]]] = None,
+           todos: Optional[BrokerList] = None) -> Dict[str, Any]:
+    """The view plus each task's summary and PRs, one card per project, and the queue."""
+    by_folder = {r["folder"]: r for r in prs.items if isinstance(r.get("folder"), str)}
     tasks = []
     cards: Dict[str, Dict[str, Any]] = {}
     for t in base["tasks"]:
@@ -323,7 +378,8 @@ def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
         good = {sid: sessions[sid] for sid in card["sessions"]
                 if sid in sessions and sessions[sid].get("ok") is True}
         card["summary"] = summary_view(projects.get(key), summarize.rollup_hash(good) if good else None)
-    return dict(base, tasks=tasks, cards=list(cards.values()), prsError=prs.error)
+    return dict(base, tasks=tasks, cards=list(cards.values()), prsError=prs.error,
+                queue=queue_view(tasks, sorts or {}, todos))
 
 
 # What the page may ask the broker, and the request fields that go through. A new
@@ -365,11 +421,19 @@ def create_app(store: Store) -> FastAPI:
         return resp
 
     summaries = SummaryFiles(config.SUMMARIES_DIR)
-    prs = PrCache(config.BROKER_SOCKET)
+    sort_files = SummaryFiles(config.SUMMARIES_DIR / summarize.SORTS_DIR if config.SUMMARIES_DIR else None,
+                              missing_ok=True)
+    prs = BrokerList(config.BROKER_SOCKET, "prs", "repos")
+    todos = BrokerList(config.BROKER_SOCKET, "todos", "projects")
 
     def current() -> Dict[str, Any]:
         sessions, projects = summaries.load()
-        return joined(view(store.get(), time.time()), sessions, projects, prs)
+        sorts, _ = sort_files.load()
+        return joined(view(store.get(), time.time()), sessions, projects, prs, sorts, todos)
+
+    async def refresh(visitor: str) -> None:
+        await prs.ensure(visitor)
+        await todos.ensure(visitor)
 
     def token(request: Request) -> str:
         return request.headers.get("cf-access-jwt-assertion", "")
@@ -400,7 +464,7 @@ def create_app(store: Store) -> FastAPI:
 
     @app.get("/api/state", dependencies=gated)
     async def state(request: Request):
-        await prs.ensure(token(request))
+        await refresh(token(request))
         return JSONResponse(current(), headers={"Cache-Control": "no-store"})
 
     @app.post("/api/broker/{action}", dependencies=gated)
@@ -420,6 +484,8 @@ def create_app(store: Store) -> FastAPI:
         req["action"] = action
         req["token"] = token(request)
         resp = await asyncio.to_thread(broker_call, config.BROKER_SOCKET, req)
+        if action.startswith("todo_"):
+            todos.expire()   # the queue's not-ready todos follow a write at once
         status = resp.pop("status", 200) if not resp.get("ok") else 200
         return JSONResponse(resp, status_code=status, headers={"Cache-Control": "no-store"})
 
@@ -431,8 +497,8 @@ def create_app(store: Store) -> FastAPI:
             return json.dumps(current(), separators=(",", ":"))
 
         async def disconnected() -> bool:
-            # Once a second: also when the PR list is refreshed, if it's due.
-            await prs.ensure(visitor)
+            # Once a second: also when the PR and todo lists are refreshed, if due.
+            await refresh(visitor)
             return await request.is_disconnected()
         return StreamingResponse(
             event_stream(body, disconnected), media_type="text/event-stream",
