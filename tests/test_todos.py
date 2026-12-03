@@ -39,7 +39,7 @@ def test_moving_an_item_changes_only_its_bracket():
 
 def test_a_stale_view_is_refused_and_nothing_changes():
     target = item(FILE, "Ask about the retry policy")
-    with pytest.raises(T.TodoError, match="unapproved, not approved"):
+    with pytest.raises(T.TodoError, match="marked .not ready., not .ready to start."):
         T.set_state(FILE, target.id, expected=1, to=2)
 
 
@@ -56,7 +56,7 @@ def test_moves_outside_the_allowed_set_are_refused(expected, to, body):
         T.set_state(FILE, target.id, expected=expected, to=to)
 
 
-def test_a_legacy_unchecked_box_is_approved_into_the_integer_form():
+def test_a_legacy_unchecked_box_is_marked_ready_in_the_integer_form():
     text = "## Pending\n- [ ] Old item\n"
     target = item(text, "Old item")
     assert target.legacy and target.state == 0
@@ -69,3 +69,16 @@ def test_identical_texts_get_distinct_ids_that_survive_a_change_to_the_other():
     assert first.id != second.id
     moved = T.set_state(text, second.id, expected=1, to=2)
     assert [i.id for i in T.parse(moved)] == [first.id, second.id]
+
+
+@pytest.mark.parametrize("by,author", [
+    (None, "Matt"),                                   # no By line
+    ("  **By:** Kass", "Matt"),                       # someone it doesn't know
+    ("  **By:** agent:", "Matt"),                     # an agent with no project or session
+    ("  **By:** agent:jobs/fix roster sync", "agent:jobs/fix roster sync"),
+    ("  **By:** ai.Bix (local:gemma4:26b), 2026-12-03", "ai.Bix"),
+    ("  By: ai.Bixby", "Matt"),                       # not ai.Bix, just starts like it
+])
+def test_an_item_with_no_or_an_unclear_by_is_matts(by, author):
+    text = "## Pending\n- [0] Item\n  **Why:** because\n" + (by + "\n" if by else "")
+    assert T.parse(text)[0].author == author

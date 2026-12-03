@@ -195,3 +195,48 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
   content: ""; position: absolute; left: 1px; right: 1px; top: 5px; height: 2px;
   background: var(--bix-text-faint, #6c7086); border-radius: 1px;
 }
+
+/* Todos: filters, forms and a shape per state, so the state reads without colour
+   (0 dashed ring, 1 play triangle, 2 half-filled ring, 3 tick). */
+.filters { display: flex; flex-wrap: wrap; gap: 0.5rem 0.75rem; margin: 0.6rem 0; }
+.filter, .field { display: flex; flex-direction: column; gap: 0.2rem; min-width: 0; }
+.filter { flex: 1 1 7rem; }
+.filter .bix-label, .field .bix-label {
+  font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--bix-text-faint, #6c7086);
+}
+.filter select, .field input, .todo-form select {
+  min-height: 44px; width: 100%; padding: 0 0.6rem;
+  font: inherit; font-size: 16px;  /* 16px so iOS doesn't zoom */
+  color: var(--bix-text, #cdd6f4); background: var(--bix-bg-sunken, #181825);
+  border: 1px solid var(--bix-border-strong, #45475a); border-radius: 8px;
+}
+.filter select:focus-visible, .field input:focus-visible, .btn:focus-visible {
+  outline: 2px solid var(--bix-accent, #fab387); outline-offset: 2px;
+}
+.new-todo { display: inline-flex; align-items: center; margin: 0 0 0.5rem; text-decoration: none; }
+.todo-form { display: flex; flex-direction: column; gap: 0.75rem; padding-top: 0.4rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.form-msg:empty { display: none; }
+.todo-link {
+  color: inherit; text-decoration: underline; text-underline-offset: 3px;
+  text-decoration-color: var(--bix-border-strong, #45475a);
+}
+.steps .tmark { margin-top: 0.25rem; }
+
+.tmark { position: relative; flex: none; display: inline-block; width: 12px; height: 12px; }
+.tmark.s0 { border: 1.5px dashed var(--bix-text-muted, #7f849c); border-radius: 50%; }
+.tmark.s1::after {
+  content: ""; position: absolute; left: 2px; top: 1px;
+  border-style: solid; border-width: 5px 0 5px 9px;
+  border-color: transparent transparent transparent var(--bix-accent, #fab387);
+}
+.tmark.s2 { border: 1.5px solid var(--bix-text, #cdd6f4); border-radius: 50%; }
+.tmark.s2::after {
+  content: ""; position: absolute; left: 1px; top: 1px; width: 3.5px; height: 7px;
+  background: var(--bix-text, #cdd6f4); border-radius: 4px 0 0 4px;
+}
+.tmark.s3::after {
+  content: ""; position: absolute; left: 3px; top: 0; width: 4px; height: 8px;
+  border: solid var(--bix-text-faint, #6c7086); border-width: 0 2px 2px 0; transform: rotate(45deg);
+}

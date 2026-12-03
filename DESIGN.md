@@ -409,8 +409,8 @@ has the commands and gotchas.
 
 The broker is `broker/broker.py`, a host daemon running as matt (`jobs-broker.service`).
 It is Jobs' only path for writing to the host: the jobs container never writes into the
-apps tree. Today it serves `todos`, `todo_set` and `prs` (§12). Later pieces add todo
-writes, redirects, Start now, fresh-eyes reviews and summaries here, under the same rules.
+apps tree. Today it serves `todos`, `todo_set`, `todo_add`, `todo_edit`, `todo_start`
+(Start now) and `prs` (§12). Later pieces add redirects, Start now, fresh-eyes reviews and summaries here, under the same rules.
 
 Jobs is not a place to chat with sessions. The Open view (in-browser chat, transcript
 history, tool approvals, take-over and release) was removed on 2026-12-03, with its
@@ -543,27 +543,65 @@ Matt ─▶ jobs.bix.computer (board)
  task sessions: one worktree per task, branched from origin/<default>
 ```
 
-**Todos.** One file per project, the existing `bix-infra/todos/<project>.md`. Each item
-is one line `- [N] text` with an optional indented continuation (Why, Notes), where N is
-the state:
+**Todos.** One file per project, the existing `bix-infra/todos/<project>.md` (not
+`GUIDE.md` or `ALL.md`). Each item is one line `- [N] text` with an optional indented
+continuation (`**Why:**`, `**Notes:**`, `**By:**`), where N is the state:
 
 | N | State | Who moves it there |
 |---|---|---|
-| 0 | unapproved | written by an agent or by you |
-| 1 | approved | you, on the board |
-| 2 | in progress | the project agent, when it starts the item |
-| 3 | done | the project agent, when the PR merges |
+| 0 | not ready | written by you, an agent or ai.Bix |
+| 1 | ready to start | you, on the board |
+| 2 | in progress | the tick or Start now, when the project agent starts the item |
+| 3 | done | the tick, when the item's PR merges |
 
-Allowed moves: 0→1 (approve), 1→2 (start), 2→1 (release, with a reason), 2→3 (merged).
-Nothing moves to 0 except by hand in the file. The legacy checkboxes read as `[ ]` = 0 and
-`[x]` = 3, and an item is rewritten to the integer form only when its state changes.
-Every write is a compare-and-set: the caller names the state it saw, and a stale view is
-refused, so an agent and the board can't both move the same item. Item identity is the
-text, with a suffix when two items share it, so an id survives a state change.
+Allowed moves: 0→1 (mark ready), 1→0 (not ready after all), 1→2 (start), 2→1 (release),
+2→3 (merged). The legacy checkboxes read as `[ ]` = 0 and `[x]` = 3, and an item is
+rewritten to the integer form only when its state changes. No item was migrated: none was
+at 1 or 2 when the states were renamed (2026-12-03).
+
+**Author.** `**By:** Matt`, `**By:** agent:<project>/<session name>` or `**By:** ai.Bix`
+(ai.Bix may add its model and the date after the name). A missing or unrecognised By is
+Matt's: every item written before the By line existed was written or accepted by him.
+
+**Compare-and-set.** Every write names what the caller saw, and a stale view is refused,
+so an agent and the board can't both move the same item. Item identity is the text, with
+a suffix when two items share it, so an id survives a state change. An edit changes the
+text and so the id: it names the old id, old text and state, and the reply carries the new
+id. Every writer (the broker, the tick, `add_todo`, ai.Bix's `workspace.py`) holds an
+`flock` on the todos directory while it reads, replaces and commits a file. The lock is on
+the directory because an atomic replace gives the file a new inode.
+
+**The board's Todos view.** One list of every item across the project files, pending
+(0–2) by default, each with its source (the project file), author and state, the state
+drawn as a shape (dashed ring, play triangle, half-filled ring, tick) as well as a word.
+Filters: project, author (Matt, agents, ai.Bix) and state. An item opens in the viewport
+with its Why and Notes and the actions its state allows: Mark ready and Edit (0); Start
+now, Not ready and Edit (1); Release and Edit (2). New todo adds one at state 0, By Matt.
+The broker actions: `todo_add` (project, text, why?, notes?), `todo_edit` (project, todoId,
+expected state, expectedText; text, why, notes; an empty Why or Notes removes it) and
+`todo_set` (project, todoId, expected, to). Each commits the file like the tick does; the
+commit message and the audit line never carry the todo's text.
+
+**Start now** (`todo_start`, a state-1 item) starts the project agent at once under the
+tick's rules and through its code: the usage check (`read_usage`, `usage_block`: week above
+75% or session at or above 80% refuses), at most `MAX_RUNNING` agents started by the tick
+or Start now running, and one item in progress per project. `tick.start_ready` takes the
+todos lock, checks the cap, the project and the item, starts the agent, moves 1→2, records
+the agent in `agents.json` and commits. A refusal comes back with its reason, which the
+board shows; otherwise the night tick picks the item up.
+
+**Agents add todos with `add_todo`** (the `jobs-status` MCP server, beside
+`report_status`): `add_todo(project, text, why?, notes?)`. It always writes state 0, and
+`By` is `agent:<project>/<session name>` of the calling session: the server's parent pid
+names the session file, its cwd's first directory under the apps root is the project, and
+its `name` the session name. It appends to `## Pending` of `<project>.md` (creating the file
+from GUIDE.md's skeleton), under the todos lock, and commits like the broker. Project names
+are `[a-z0-9_-]+`, not `all` or `guide`. todosDir and todosRepo come from
+`config/broker.json`; without them (the laptop) the tool refuses.
 
 **Cron tick.** Once per night-time usage window, for up to three projects, a user-level
-cron entry starts the project agent (built: see below). It takes the oldest approved item (state 1), moves it to
-2, and works it in its own worktree. The tick does nothing when no item is approved.
+cron entry starts the project agent (built: see below). It takes the oldest ready item (state 1), moves it to
+2, and works it in its own worktree. The tick does nothing when no item is ready.
 Not built: which projects, and the crontab line, are Matt's to set.
 
 **Pull requests.** Any agent may open a PR against its own project's repo, with
@@ -572,8 +610,8 @@ in the last 14 days) with `gh`, cached for a minute, and the board links each on
 GitHub. A repo that fails to list shows its error, not an empty list.
 
 **Writes go through the broker.** The jobs container never writes into the apps tree.
-The board's approve and release actions call the broker, which edits the todo file under
-the same audit as the rest.
+Every board action on a todo calls the broker, which edits the todo file under the same
+audit as the rest.
 
 **Model.** Everything Jobs starts (the main agent, project agents and task sessions) runs
 on the most capable model the subscription can use, which is Opus 5.5: the Fable alias needs
@@ -593,9 +631,9 @@ handles begins at that run. When it acts, it reads the usage first. If the week 
 75% or the current session is at or above 80%, or the usage can't be read, it starts
 nothing. Otherwise it closes any
 in-progress todo whose `todo-<id>` PR has merged (2→3), then starts at most three agents,
-one per project with no item in progress, each on that project's oldest approved todo
-(1→2). At most `MAX_RUNNING` (3) agents that this tick started run at once; agents
-started by hand don't count. A tick at the cap starts nothing. An
+one per project with no item in progress, each on that project's oldest ready todo
+(1→2), through `start_ready` (shared with Start now). At most `MAX_RUNNING` (3) agents
+started by the tick or Start now run at once; agents started by hand don't count. A tick at the cap starts nothing. An
 agent is `claude -p` (Opus) in its own worktree on `todo-<id>`. It may read and edit, run git,
 `gh pr create`, the tests and `docker build`; anything else is refused without a person
 watching. It opens a draft PR and stops. Every state change is committed to the todos
