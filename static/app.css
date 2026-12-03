@@ -265,3 +265,56 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
   color: var(--bix-text-faint, #6c7086);
 }
 .kv > :last-child { min-width: 0; overflow-wrap: anywhere; }
+
+/* The "Needs you" queue, above the project cards (DESIGN.md §9c). One group per kind of
+   ask, in a fixed order, each with its own shape as well as its label: hands-on a filled
+   square, sign-off a hollow diamond, taste an upward triangle, question a ring with "?",
+   not-ready todos the dashed ring the Todos view uses for state 0. */
+.queue .q-group + .q-group { margin-top: 0.9rem; }
+.q-row p, .q-row .meta { margin-left: 0; }   /* no status mark in a queue row: all of them need you */
+.q-head {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 0.2rem 0.55rem;
+  margin: 0.7rem 0 0.1rem; font-size: 0.9rem; font-weight: 400;
+}
+.q-head .q-label { color: var(--bix-text, #cdd6f4); }
+.q-head .count { color: var(--bix-text-muted, #7f849c); font-size: 0.8rem; }
+.q-hint { flex-basis: 100%; margin-left: calc(12px + 0.55rem); font-size: 0.78rem; color: var(--bix-text-faint, #6c7086); }
+.q-row .needs { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Not-ready todos: one row that opens in place (a real button, 44px tall). */
+.q-toggle {
+  display: flex; align-items: center; gap: 0.55rem; width: 100%; min-height: 44px;
+  padding: 0 0.4rem; margin: 0 -0.4rem;
+  font: inherit; font-size: 0.9rem; text-align: left; color: inherit;
+  background: transparent; border: 0; border-radius: 8px; cursor: pointer;
+}
+.q-toggle:hover { background: var(--bix-bg-sunken, #181825); }
+.q-toggle:focus-visible { outline: 2px solid var(--bix-accent, #fab387); outline-offset: 2px; }
+.q-chev { margin-left: auto; font-size: 0.8rem; color: var(--bix-text-muted, #7f849c); }
+.q-all {
+  display: inline-flex; align-items: center; min-height: 44px; font-size: 0.85rem;
+  color: var(--bix-text-muted, #7f849c); text-decoration: underline; text-underline-offset: 3px;
+}
+.q-all:hover { color: var(--bix-text, #cdd6f4); }
+
+.gmark { position: relative; flex: none; display: inline-block; width: 12px; height: 12px; }
+.gmark.hands-on::after {
+  content: ""; position: absolute; inset: 1px; border-radius: 2px;
+  background: var(--bix-text-soft, #bac2de);
+}
+.gmark.sign-off::after {
+  content: ""; position: absolute; inset: 2px;
+  border: 1.5px solid var(--bix-text-soft, #bac2de); transform: rotate(45deg);
+}
+.gmark.taste::after {
+  content: ""; position: absolute; inset: 0 0 1px;
+  background: var(--bix-text-soft, #bac2de); clip-path: polygon(50% 0, 100% 100%, 0 100%);
+}
+.gmark.question { border: 1.5px solid var(--bix-text-soft, #bac2de); border-radius: 50%; }
+.gmark.question::after {
+  content: "?"; position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  font: 700 8px/1 var(--bix-sans, "Helvetica Neue", Helvetica, Arial, sans-serif);
+  color: var(--bix-text-soft, #bac2de);
+}
+.gmark.todo { border: 1.5px dashed var(--bix-text-muted, #7f849c); border-radius: 50%; }

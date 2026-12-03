@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 import collector
 import config
 import web
+from broker import summarize
 
 
 def snap(**over):
@@ -107,10 +108,40 @@ def test_a_failed_summary_is_shown_failed_and_an_old_one_never_as_current(local,
     assert got["s3"] == {"state": "current", "text": "about this slice", "at": 1000, "error": None, "earlier": None}
 
 
+def test_needs_you_queue_never_drops_an_unsorted_or_failed_task(local, monkeypatch, tmp_path):
+    sorts = tmp_path / summarize.SORTS_DIR
+    sorts.mkdir()
+    h = summarize.needs_hash
+    (sorts / "sorted.json").write_text(json.dumps({"group": "taste", "ok": True, "sourceHash": h("pick a font")}))
+    (sorts / "failed.json").write_text(json.dumps({"group": None, "ok": False, "error": "claude exited 1",
+                                                   "sourceHash": h("deploy?")}))
+    # A sort of an earlier request doesn't file the new one.
+    (sorts / "stale.json").write_text(json.dumps({"group": "hands-on", "ok": True, "sourceHash": h("old ask")}))
+    monkeypatch.setattr(config, "SUMMARIES_DIR", tmp_path)
+    monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
+    monkeypatch.setattr(web, "broker_call", lambda path, req: (
+        {"ok": False, "error": "the broker isn't reachable"} if req["action"] == "todos" else {"ok": True, "repos": []}))
+
+    def blocked(sid, why):
+        return task(id=sid, status="needs-you", needs=why, blocked={"on": "you", "why": why})
+
+    store = web.Store()
+    store.set(snap(tasks=[blocked("sorted", "pick a font"), blocked("failed", "deploy?"),
+                          blocked("stale", "new ask"), blocked("unsorted", "which?"),
+                          task(id="limit", status="needs-you", blocked={"on": "limit", "why": "usage limit"})]))
+    q = client(store).get("/api/state").json()["queue"]
+    got = {b["id"]: (b["group"], b["sort"]) for b in q["blocked"]}
+    assert got == {"sorted": ("taste", "sorted"), "failed": ("question", "failed"),
+                   "stale": ("question", "unsorted"), "unsorted": ("question", "unsorted")}
+    assert q["todos"] is None and q["todosError"] == "the broker isn't reachable"
+
+
 def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(local, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
 
     def fake(socket_path, req):
+        if req["action"] == "todos":
+            return {"ok": True, "projects": []}
         assert req == {"action": "prs", "token": "visitor-jwt"}
         pr = {"title": "t", "url": "https://github.com/o/jobs/pull/1", "draft": False, "updatedAt": 1}
         return {"ok": True, "repos": [

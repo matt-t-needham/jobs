@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import collector
+from broker import summarize
 from collector import Collector, load_config
 
 NOW = int(time.time() * 1000)
@@ -416,6 +417,22 @@ def test_status_card_saying_waiting_on_you_makes_needs_you(env):
     assert t["status"] == "needs-you"
     assert t["needs"] == "pick A or B?"
     assert t["blocked"] == {"on": "you", "why": "pick A or B?"}
+
+
+def test_needs_you_queue_takes_cards_blocked_on_you_not_on_ci(env):
+    cfg, cards = with_cards(env)
+    job(env, "j1", "s-ci", env["home"] / "apps", "working")
+    card(cards, "s-ci", blocked={"on": "ci", "why": "waiting for the build"})
+    job(env, "j2", "s-you", env["home"] / "apps", "working")
+    card(cards, "s-you", blocked={"on": "you", "why": "pick A or B?"})
+    # A blocked job is waiting on the person, even if its last card said ci.
+    job(env, "j3", "s-wait", env["home"] / "apps", "blocked", needs="Allow the deploy?")
+    card(cards, "s-wait", blocked={"on": "ci", "why": "waiting for the build"})
+    got = tasks(Collector(cfg).snapshot())
+    assert got["s-ci"]["status"] == "working" and not summarize.waits_on_you(got["s-ci"])
+    assert summarize.waits_on_you(got["s-you"])
+    assert summarize.waits_on_you(got["s-wait"])
+    assert summarize.needs_text(got["s-wait"]) == "Allow the deploy?"
 
 
 def test_status_card_expires_at_the_age_limit_not_before(env):

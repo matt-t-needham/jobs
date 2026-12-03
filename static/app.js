@@ -4,7 +4,8 @@
 // session (#task=<id>) fills the viewport with its card: status, the Haiku summary, goal,
 // plan, its pull requests and where it runs. The Todos view (#todos) lists every
 // project's todos, and the Projects view (#projects) their counts and PRs, both from the
-// broker. Every string from the server goes in through textContent: names, details,
+// broker. Above the cards, the "Needs you" queue: every task blocked on Matt, in the
+// group Haiku sorted it into, then the todos not yet marked ready. Every string from the server goes in through textContent: names, details,
 // needs and summaries are written by a model and may carry hostile text.
 
 const LABELS = {
@@ -17,6 +18,16 @@ const BLOCKED = {
   limit: { label: "Blocked on a usage limit", mark: "stalled" },
   other: { label: "Blocked on something else", mark: "stalled" },
 };
+
+// The "Needs you" groups, in the order Matt works through them. Each has its own shape
+// as well as its label, so a group never reads by colour alone (DESIGN.md §9c).
+const GROUPS = [
+  { key: "hands-on", label: "Hands-on", hint: "sudo, accounts, credentials, sign-ups" },
+  { key: "sign-off", label: "Sign-off", hint: "releases, emails, hard to undo" },
+  { key: "taste", label: "Taste", hint: "design and product choices" },
+  { key: "question", label: "Question", hint: "everything else" },
+];
+const SORT_NOTES = { unsorted: "not sorted yet", failed: "sorting failed" };
 
 let state = null;
 let connected = false;
@@ -122,7 +133,10 @@ function renderSite() {
   }
   if (label) nav.append(el("span", "sep", "/"));
   nav.append("jobs");
-  document.title = label ? "Jobs · " + label : "Jobs";
+  // The count of tasks blocked on Matt, so the tab says it from another tab. Not the
+  // todos: there are always some, and they would swamp it.
+  const n = state && state.queue ? state.queue.blocked.length : 0;
+  document.title = (n ? "(" + n + ") " : "") + (label ? "Jobs · " + label : "Jobs");
 }
 
 function renderNotices() {
@@ -169,11 +183,130 @@ function summaryNodes(s, noneText) {
   return nodes;
 }
 
+function groupMark(key, label) {
+  const m = el("span", "gmark " + key);
+  m.setAttribute("role", "img");
+  m.setAttribute("aria-label", label);
+  m.title = label;
+  return m;
+}
+
+function queueGroup(key, label, hint, count, rows, error) {
+  const g = el("section", "q-group");
+  const h = el("h3", "q-head");
+  h.append(groupMark(key, label), el("span", "q-label", label), el("span", "count mono", String(count)));
+  if (hint) h.append(el("span", "q-hint", hint));
+  g.append(h);
+  if (error) g.append(el("p", "notice", error));
+  if (rows.length) {
+    const ul = el("ul", "rows");
+    rows.forEach((r) => ul.append(r));
+    g.append(ul);
+  }
+  return g;
+}
+
+// A task blocked on Matt: its name, what it needs (one line) and how long it's waited.
+// A task whose sort is missing or failed sits in Question and says so.
+function queueTaskRow(b) {
+  const li = el("li");
+  const a = el("a", "row q-row");
+  a.href = "#task=" + encodeURIComponent(b.id);
+  if (selectedId() === b.id) a.setAttribute("aria-current", "true");
+  a.append(el("span", "head"));
+  a.firstChild.append(el("span", "name", b.name || "untitled"));
+  if (b.needs) {
+    const n = el("p", "needs", b.needs);
+    n.title = b.needs;
+    a.append(n);
+  }
+  const note = SORT_NOTES[b.sort];
+  a.append(joined([ago(b.since) ? el("span", null, "waiting since " + ago(b.since)) : null,
+    note ? el("span", null, note) : null]));
+  if (b.sort === "failed" && b.error) a.title = "Sorting failed: " + b.error;
+  li.append(a);
+  return li;
+}
+
+function queueTodoRow(t) {
+  const li = el("li");
+  const a = el("a", "row q-row");
+  a.href = todoHash(t.project, t.id);
+  a.append(el("span", "head"));
+  a.firstChild.append(el("span", "name", t.text || "untitled"));
+  a.append(joined([el("span", "mono", t.project), el("span", null, t.author)]));
+  li.append(a);
+  return li;
+}
+
+// The not-ready todos: often a hundred or more, so they start collapsed to one row (shape,
+// label, count) and open in place, so they never bury the blocked tasks above. Whether
+// it's open lasts for the tab's session.
+const TODOS_OPEN_KEY = "jobs.queue.todosOpen";
+let todosOpen = (() => {
+  try { return sessionStorage.getItem(TODOS_OPEN_KEY) === "1"; } catch (err) { return false; }
+})();
+
+function todoGroup(todos, error) {
+  const open = todosOpen;
+  const g = el("section", "q-group");
+  const toggle = el("button", "q-toggle");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  toggle.append(groupMark("todo", "Todos not ready"), el("span", "q-label", "Todos not ready"),
+    el("span", "count mono", String(todos.length)), el("span", "q-chev", open ? "Hide" : "Show"));
+  toggle.addEventListener("click", () => {
+    todosOpen = !open;
+    // Best effort: without storage (private mode) it still toggles, just not across reloads.
+    try { sessionStorage.setItem(TODOS_OPEN_KEY, todosOpen ? "1" : "0"); } catch (err) { console.warn("jobs: sessionStorage unavailable", err); }
+    renderList();
+    const again = document.querySelector(".q-toggle");
+    if (again) again.focus();   // the redraw replaced the button; keep keyboard focus on it
+  });
+  const h = el("h3", "q-head");
+  h.append(toggle);
+  g.append(h);
+  if (error) g.append(el("p", "notice", "Todos: " + error));
+  const body = el("div", "q-body");
+  body.hidden = !open;
+  const all = el("a", "q-all", "Open in Todos, filtered to not ready");
+  all.href = "#todos";
+  all.addEventListener("click", () => { todoFilter.state = "0"; todoFilter.project = ""; todoFilter.author = ""; });
+  body.append(all);
+  if (todos.length) {
+    const ul = el("ul", "rows");
+    todos.forEach((t) => ul.append(queueTodoRow(t)));
+    body.append(ul);
+  }
+  g.append(body);
+  return g;
+}
+
+// The "Needs you" queue: fixed group order, empty groups hidden. Not-ready todos come
+// last; if the broker couldn't list them, the group shows the error instead.
+function renderQueue(root) {
+  const q = state && state.queue;
+  if (!q) return;
+  const groups = [];
+  for (const g of GROUPS) {
+    const mine = q.blocked.filter((b) => b.group === g.key);
+    if (mine.length) groups.push(queueGroup(g.key, g.label, g.hint, mine.length, mine.map(queueTaskRow)));
+  }
+  const todos = q.todos || [];
+  if (todos.length || q.todosError) groups.push(todoGroup(todos, q.todosError));
+  if (!groups.length) return;
+  const sec = el("section", "queue");
+  const h = el("h2", "bix-label", "Needs you");
+  sec.append(h, ...groups);
+  root.append(sec);
+}
+
 // One card per project: name and session count, repo link, open PRs, the roll-up, then
 // its session rows. Projects sort by their most urgent session, then the latest activity.
 function renderList() {
   const root = document.getElementById("projects");
   root.replaceChildren();
+  renderQueue(root);
   const tasks = (state && state.tasks) || [];
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const rank = (t) => ORDER.indexOf(t.status);

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import collector
 from broker import summarize
 
@@ -59,3 +61,41 @@ def test_a_failed_summary_keeps_the_old_text_only_as_last_good(tmp_path):
     rec = json.loads((out / "s1.json").read_text())
     assert rec["ok"] is False and rec["summary"] is None and rec["error"] == "claude exited 1"
     assert rec["lastGood"]["summary"] == "the good one"
+
+
+def blocked_on_you(cfg, needs):
+    cfg.snapshot_file.write_text(json.dumps({"tasks": [
+        {"id": "s1", "projectId": "bix", "repo": "jobs", "name": "cards", "status": "needs-you",
+         "needs": needs, "blocked": {"on": "you", "why": needs}}]}))
+
+
+def test_a_blocked_task_is_sorted_again_only_when_its_needs_text_changes(tmp_path):
+    cfg, ctx, out = setup(tmp_path)
+    sorts = []
+
+    def call(system, prompt):
+        assert system == summarize.SORT_SYSTEM   # no slices, so no summaries
+        sorts.append(prompt)
+        return "sign-off"
+
+    blocked_on_you(cfg, "Merge the release PR?")
+    summarize.run(cfg, call)
+    summarize.run(cfg, call)
+    assert len(sorts) == 1
+    rec = json.loads((out / "sorts" / "s1.json").read_text())
+    assert rec["ok"] and rec["group"] == "sign-off"
+    assert rec["sourceHash"] == summarize.needs_hash("Merge the release PR?")
+
+    blocked_on_you(cfg, "Send the email?")
+    summarize.run(cfg, call)
+    assert len(sorts) == 2 and "Send the email?" in sorts[1]
+
+
+@pytest.mark.parametrize("reply", ["taste, I think", "hands-on or sign-off", "design"])
+def test_a_sort_answer_outside_the_four_groups_is_a_failure(tmp_path, reply):
+    cfg, ctx, out = setup(tmp_path)
+    blocked_on_you(cfg, "Which colour?")
+    assert summarize.run(cfg, lambda s, p: reply) == 1
+    rec = json.loads((out / "sorts" / "s1.json").read_text())
+    assert rec["ok"] is False and rec["group"] is None
+    assert reply not in rec["error"]   # model text stays out of errors and logs

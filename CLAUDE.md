@@ -28,10 +28,10 @@ bix-specific goes in code: it lives in `config/bix.json`, compose and the unit.
 | `broker/broker.py` | The broker (host, matt, `jobs-broker.service`): Jobs' only path for writing to the host. One unix socket (`broker.sock`), Access JWT checked on every action, a fixed action list (`Broker.ACTIONS`: `todos`, `todo_set`, `todo_add`, `todo_edit`, `todo_start`, `prs`), one audit line per action, never todo text. A new action needs a `_name(req)` handler, its name in `ACTIONS`, and its name and fields in web.py's `BROKER_ACTIONS`/`BROKER_FIELDS`. Design: DESIGN.md §9a. Config `config/broker.json` (empty `aud` = refuses to start) |
 | `broker/todos.py` | The todo files: parser (state, `By` author, Why/Notes), compare-and-set writers (`set_state`, `add_item`, `edit_item`), the todos-directory `flock` every writer holds (shared with ai.Bix), `commit_file`. Stdlib only. DESIGN.md §12 |
 | `broker/tick.py` | Nightly project tick (cron, every 10 min 22:00–04:50): once per usage window, starts agents on ready-to-start todos. `start_ready` is the one start path, shared with the broker's Start now (`todo_start`). Caches the window's reset in `~/jobs/broker/tick.json` and skips the `claude -p /usage` check until it passes. DESIGN.md §12 |
-| `broker/summarize.py` | Haiku summaries (cron, every 10 min): `claude -p --model haiku`, no tools/MCP/user settings/CLAUDE.md, on each context slice whose `slice_hash` changed (max 15 a run, oldest first), writing `~/jobs/summaries/<sessionId>.json`; then project roll-ups `project-<key>.json`. A failure is `ok: false`, the old text only as `lastGood`. DESIGN.md §9b |
+| `broker/summarize.py` | Haiku summaries (cron, every 10 min): `claude -p --model haiku`, no tools/MCP/user settings/CLAUDE.md, on each context slice whose `slice_hash` changed (max 15 a run, oldest first), writing `~/jobs/summaries/<sessionId>.json`; then project roll-ups `project-<key>.json`. A failure is `ok: false`, the old text only as `lastGood`. First it sorts each task blocked on Matt (`waits_on_you`) into a "Needs you" group (`GROUPS`), re-sorting only when `needs_hash` of its needs text changes: `sorts/<sessionId>.json`. DESIGN.md §9b, §9c |
 | `broker/probe.py` | Checks a running broker's front door: socket mode, refusal without a token, no other socket, no TCP listener. Run after `install-broker.sh` |
 | `hook.py` | Claude Code hook → one JSON file per event in the spool. Keeps event, session id, time, and for Notification its type and message only. Exit 1 on failure (non-blocking) |
-| `web.py` | FastAPI: `/` + `/static/app.{js,css}`, `/api/state`, `/api/broker/<action>` (forwards to the broker), `/api/events` (SSE, full view on change, keepalive 15 s), `/healthz` (503 when the snapshot is older than `STALE_SECONDS`). Follows the snapshot file (`JOBS_SNAPSHOT`) or runs the collector in a thread (`JOBS_CONFIG`). Joins each task's summary (`JOBS_SUMMARIES`, `summary_view`) and PRs (broker `prs`, 60 s cache, head branch = session branch) and builds the project `cards` |
+| `web.py` | FastAPI: `/` + `/static/app.{js,css}`, `/api/state`, `/api/broker/<action>` (forwards to the broker), `/api/events` (SSE, full view on change, keepalive 15 s), `/healthz` (503 when the snapshot is older than `STALE_SECONDS`). Follows the snapshot file (`JOBS_SNAPSHOT`) or runs the collector in a thread (`JOBS_CONFIG`). Joins each task's summary (`JOBS_SUMMARIES`, `summary_view`) and PRs (broker `prs`, 60 s cache, head branch = session branch), builds the project `cards` and the `queue` (`queue_view`: blocked tasks by their sort, not-ready todos from broker `todos`) |
 | `auth.py` | Access JWT on every route but `/healthz`; unset `ACCESS_AUD` refuses all. `LOCAL_ONLY=1` (laptop) skips it and only accepts Host `localhost`/`127.0.0.1` |
 | `static/` | No build step. All server text goes in via `textContent` (a test checks there's no `innerHTML`) |
 | `systemd/jobs-collector.service` | The hardened host unit; see Gotchas |
@@ -67,6 +67,12 @@ bix-specific goes in code: it lives in `config/bix.json`, compose and the unit.
   A trial: add `--limit 1`.
 - **Summary text stays out of logs.** summarize.py logs session id prefixes, ok/`FAILED`,
   durations and counts; on failure only the CLI's stderr line, never stdout (model text).
+- **A blocked task is never hidden from the queue.** The sort decides only its group: no
+  sort, a failed one, or a sort of an earlier needs text puts it in Question, marked. Its
+  needs text and the model's reply stay out of logs, like summaries.
+- **The queue counts `blocked.on`, not just the status.** `needs-you` on a usage limit isn't
+  Matt's to act on; `waits_on_you` (summarize.py) is the one rule, used by the sorter and
+  the web.
 - **An old summary is never shown as current.** Current means good *and* `sourceHash` ==
   the task's `contextHash`; failed shows the error, with the old text only as `lastGood`
   under an "out of date" label.
