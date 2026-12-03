@@ -542,12 +542,15 @@ so he can work through one kind of ask in a sitting.
   | Sign-off | hollow diamond | prod releases, emails, anything hard to undo |
   | Taste | upward triangle | design and product choices |
   | Question | ring with "?" | everything else |
-  | Not ready | dashed ring (the todo state-0 shape) | todos to mark ready or edit |
+  | Todos not ready | dashed ring (the todo state-0 shape) | todos to mark ready or edit; collapsed by default |
 
   Empty groups are hidden. A blocked row links to its session card (`#task=<id>`) and
   shows the needs text on one line and how long it has waited; rows run oldest first. A
   todo row links to the todo in the Todos view (`#todo=<project>/<id>`), where Matt marks
-  it ready. If the broker can't list the todos, the group shows the error, never an empty
+  it ready. The todo group is often a hundred items or more, so it starts collapsed to one
+  row (its shape, "Todos not ready", the count): a real button with `aria-expanded`, 44 px
+  tall, that opens the list in place, with a link to the Todos view filtered to not ready.
+  Whether it's open lasts for the tab (`sessionStorage`). The blocked groups are always open. If the broker can't list the todos, the group shows the error, never an empty
   list; without a broker (the laptop) there is no todo group.
 - **Sorting.** `broker/summarize.py`'s cron run sorts each task blocked on Matt before it
   writes summaries: the same `claude -p --model haiku` call with the same flags, on the

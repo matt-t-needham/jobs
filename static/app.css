@@ -281,6 +281,22 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
 .q-hint { flex-basis: 100%; margin-left: calc(12px + 0.55rem); font-size: 0.78rem; color: var(--bix-text-faint, #6c7086); }
 .q-row .needs { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* Not-ready todos: one row that opens in place (a real button, 44px tall). */
+.q-toggle {
+  display: flex; align-items: center; gap: 0.55rem; width: 100%; min-height: 44px;
+  padding: 0 0.4rem; margin: 0 -0.4rem;
+  font: inherit; font-size: 0.9rem; text-align: left; color: inherit;
+  background: transparent; border: 0; border-radius: 8px; cursor: pointer;
+}
+.q-toggle:hover { background: var(--bix-bg-sunken, #181825); }
+.q-toggle:focus-visible { outline: 2px solid var(--bix-accent, #fab387); outline-offset: 2px; }
+.q-chev { margin-left: auto; font-size: 0.8rem; color: var(--bix-text-muted, #7f849c); }
+.q-all {
+  display: inline-flex; align-items: center; min-height: 44px; font-size: 0.85rem;
+  color: var(--bix-text-muted, #7f849c); text-decoration: underline; text-underline-offset: 3px;
+}
+.q-all:hover { color: var(--bix-text, #cdd6f4); }
+
 .gmark { position: relative; flex: none; display: inline-block; width: 12px; height: 12px; }
 .gmark.hands-on::after {
   content: ""; position: absolute; inset: 1px; border-radius: 2px;

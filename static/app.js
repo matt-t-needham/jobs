@@ -239,6 +239,49 @@ function queueTodoRow(t) {
   return li;
 }
 
+// The not-ready todos: often a hundred or more, so they start collapsed to one row (shape,
+// label, count) and open in place, so they never bury the blocked tasks above. Whether
+// it's open lasts for the tab's session.
+const TODOS_OPEN_KEY = "jobs.queue.todosOpen";
+let todosOpen = (() => {
+  try { return sessionStorage.getItem(TODOS_OPEN_KEY) === "1"; } catch (err) { return false; }
+})();
+
+function todoGroup(todos, error) {
+  const open = todosOpen;
+  const g = el("section", "q-group");
+  const toggle = el("button", "q-toggle");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  toggle.append(groupMark("todo", "Todos not ready"), el("span", "q-label", "Todos not ready"),
+    el("span", "count mono", String(todos.length)), el("span", "q-chev", open ? "Hide" : "Show"));
+  toggle.addEventListener("click", () => {
+    todosOpen = !open;
+    // Best effort: without storage (private mode) it still toggles, just not across reloads.
+    try { sessionStorage.setItem(TODOS_OPEN_KEY, todosOpen ? "1" : "0"); } catch (err) { console.warn("jobs: sessionStorage unavailable", err); }
+    renderList();
+    const again = document.querySelector(".q-toggle");
+    if (again) again.focus();   // the redraw replaced the button; keep keyboard focus on it
+  });
+  const h = el("h3", "q-head");
+  h.append(toggle);
+  g.append(h);
+  if (error) g.append(el("p", "notice", "Todos: " + error));
+  const body = el("div", "q-body");
+  body.hidden = !open;
+  const all = el("a", "q-all", "Open in Todos, filtered to not ready");
+  all.href = "#todos";
+  all.addEventListener("click", () => { todoFilter.state = "0"; todoFilter.project = ""; todoFilter.author = ""; });
+  body.append(all);
+  if (todos.length) {
+    const ul = el("ul", "rows");
+    todos.forEach((t) => ul.append(queueTodoRow(t)));
+    body.append(ul);
+  }
+  g.append(body);
+  return g;
+}
+
 // The "Needs you" queue: fixed group order, empty groups hidden. Not-ready todos come
 // last; if the broker couldn't list them, the group shows the error instead.
 function renderQueue(root) {
@@ -250,10 +293,7 @@ function renderQueue(root) {
     if (mine.length) groups.push(queueGroup(g.key, g.label, g.hint, mine.length, mine.map(queueTaskRow)));
   }
   const todos = q.todos || [];
-  if (todos.length || q.todosError) {
-    groups.push(queueGroup("todo", "Not ready", "todos to mark ready or edit", todos.length,
-      todos.map(queueTodoRow), q.todosError ? "Todos: " + q.todosError : null));
-  }
+  if (todos.length || q.todosError) groups.push(todoGroup(todos, q.todosError));
   if (!groups.length) return;
   const sec = el("section", "queue");
   const h = el("h2", "bix-label", "Needs you");
