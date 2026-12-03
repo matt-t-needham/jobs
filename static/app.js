@@ -414,12 +414,70 @@ function viewport(t) {
   v.append(block("Goal", [t.goal ? el("p", "v-text", t.goal) : muted("Not known yet.")]));
   if (t.progress) v.append(progressBlock(t.progress));
   v.append(block("Pull requests", sessionPrNodes(t)));
+  if (t.review) v.append(block("Fresh-eyes review", reviewNodes(t)));
 
   const where = [kv("Folder", el("span", "mono", t.folder || "unknown"))];
   if (t.prs && t.prs.url) where.push(kv("Repo", outLink("repo-link mono", t.prs.repo, t.prs.url)));
   where.push(kv("Branch", el("span", "mono", t.branch || "unknown")));
   v.append(block("Where", where));
   return v;
+}
+
+// ---------------------------------------------------------------- Fresh-eyes review
+// (DESIGN.md §9e.) Offered only when the session said its work is ready and its open PR has
+// no review: the click is Matt's go-ahead, and the broker checks it all again. Once per PR:
+// a running or done review offers nothing more; a failed one produced no review, so it may
+// be retried. The findings are shown exactly as returned, as plain text.
+
+const REVIEW_STATES = {
+  running: { mark: "working", label: "Running" },
+  done: { mark: "done", label: "Reviewed" },
+  failed: { mark: "dead", label: "Failed" },
+};
+const reviewMsgs = new Map();   // session id -> the broker's last refusal
+const reviewSending = new Set();
+
+async function startReview(t) {
+  const pr = t.review.pr ? "PR #" + t.review.pr : "this session's PR";
+  if (!window.confirm("Run a fresh-eyes review of " + pr + "? It runs once per PR, on Opus, with two reviewer agents.")) return;
+  reviewSending.add(t.id);
+  reviewMsgs.delete(t.id);
+  renderView();
+  try {
+    await api("review", { sessionId: t.id });
+  } catch (err) {
+    reviewMsgs.set(t.id, "Not started: " + err.message.replace(/^not started: /, ""));
+  } finally {
+    reviewSending.delete(t.id);
+    renderView();
+  }
+}
+
+function reviewNodes(t) {
+  const r = t.review;
+  const nodes = [];
+  if (state.reviewsError) nodes.push(el("p", "notice", "Review states may be out of date: " + state.reviewsError));
+  const st = REVIEW_STATES[r.state];
+  if (st) {
+    const line = el("p", "v-status");
+    const when = r.state === "running" ? "started " + ago(r.startedAt) : ago(r.finishedAt);
+    line.append(mark(st.mark, "review " + r.state), el("span", null, st.label + (when ? " " + when : "")));
+    nodes.push(line);
+  }
+  if (r.state === "failed") {
+    nodes.push(el("p", "notice", "Review failed: " + (r.error || "no reason given") + ". A failed run produced no review, so it can be run again."));
+  }
+  if (r.state === "done") nodes.push(el("p", "turn-text", r.findings || "The review returned no text."));
+  if (r.action) {
+    if (!r.state) nodes.push(muted("The session says its work is finished. One review per PR, within the usage limits."));
+    const b = button(r.action === "retry" ? "Retry review" : "Run fresh-eyes review", "btn", () => startReview(t));
+    b.disabled = reviewSending.has(t.id);
+    const row = el("div", "actions");
+    row.append(b);
+    nodes.push(row);
+  }
+  if (reviewMsgs.has(t.id)) nodes.push(el("p", "notice form-msg", reviewMsgs.get(t.id)));
+  return nodes;
 }
 
 // ---------------------------------------------------------------- Redirects

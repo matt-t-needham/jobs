@@ -337,6 +337,9 @@ project follows (from `bix/CLAUDE.md`), plus what they mean for this page.
   `blocked.on: you` card makes the task `needs-you`, a card that names another blocker
   doesn't override a process that is itself waiting on you (§9c), and a card older than two
   hours is a guess again. Up to 20 steps; text is redacted and cut like the rest.
+  `ready_for_review: true` (default false; any later report without it clears it) says the
+  work is finished and its PR is ready for a fresh-eyes review (§9e). The collector carries
+  it as the task's `readyForReview`, and it does not expire with the card's other fields.
 - **Tiles** are text-led, not icon cards: a `--bix-bg-sunken` panel with a hairline
   `--bix-border` and 8px radius. First line: the status mark, then the task name. Second line, muted: repo
   and branch (monospace), "N min ago" and cost. A `needs-you` tile adds the `needs` line in
@@ -430,8 +433,8 @@ has the commands and gotchas.
 The broker is `broker/broker.py`, a host daemon running as matt (`jobs-broker.service`).
 It is Jobs' only path for writing to the host: the jobs container never writes into the
 apps tree. Today it serves `todos`, `todo_set`, `todo_add`, `todo_edit`, `todo_start`
-(Start now) and `prs` (§12), and `redirect` and `inbox` (§9d). Fresh-eyes reviews come
-next, under the same rules. Summaries (§9b) are broker-owned too: `broker/summarize.py`, run by cron as
+(Start now) and `prs` (§12), `redirect` and `inbox` (§9d), and `review` and `reviews`
+(§9e). Summaries (§9b) are broker-owned too: `broker/summarize.py`, run by cron as
 matt, outside the socket.
 
 Jobs is not a place to chat with sessions. The Open view (in-browser chat, transcript
@@ -625,6 +628,71 @@ the session reads it at its next tool call or stop. Never dropped silently.
   ring, delivered half-filled ring, acknowledged tick) and when. A failed send shows the
   broker's error and keeps the text in the box. The box is kept per session across pushes,
   and while it has focus a push updates only the messages, so a draft survives.
+
+## 9e. Fresh-eyes review on request (built 2026-12-03)
+
+When a session believes its work is finished, Matt starts a fresh-eyes review of its PR
+from its card with one click. The findings appear on the card exactly as returned. Nothing
+is fixed automatically: what to do with them is Matt's review rule (show, judge, ask).
+
+- **The offer.** The session calls `report_status` with `ready_for_review: true` (§8,
+  status cards). The card's Fresh-eyes review block shows **Run fresh-eyes review** only
+  when the flag is set, the session has an open PR (joined by head branch, as the cards
+  already do) and that PR has no review record. The click asks to confirm, then is Matt's
+  go-ahead.
+- **Once per PR.** A record is keyed by PR (`owner/repo#n`), not by session, so a resumed
+  session sees the same review. A running review shows its shape and when it started; a
+  done one shows "Reviewed <time>" and the findings; neither offers the button again. A
+  failed run produced no review, so it shows its error and offers **Retry review**, and
+  only then.
+- **The broker checks it all again** (`review`, sessionId); the page is never trusted.
+  The card file itself (`~/jobs/cards/<sid>.json`) must say `readyForReview: true`; the
+  session's cwd and branch come from the last record of its transcript that names them
+  (the collector reads the branch from the same field); the folder must exist; `gh pr list
+  --head <branch> --state open`, run in that folder, must find exactly one open PR; no
+  running or done record may exist for it; and the usage gate must pass: the tick's own
+  `usage_block(read_usage())`, as Start now uses it (Matt, 2026-12-03). Any refusal comes
+  back with its reason, which the card shows. Then, under `~/jobs/reviews/.lock`, it writes
+  the running record **before** launching, so a second click finds it.
+- **Launch.** `claude -p "/fresh-eyes-review <PR url> …" --model opus --output-format json`
+  (Opus: the most capable model the subscription runs, §12 Model), cwd the session's
+  folder, its own session (`start_new_session`), output to the record's `.log`. The skill
+  has `disable-model-invocation`, so the slash command must open the prompt (a slash
+  command in a `-p` prompt is a user invocation). The prompt adds: review `gh pr diff`, not
+  `master...HEAD`, and report the findings only; do not fix anything, commit, push or
+  comment (the skill's own "After" says to fix). Tools: `--allowedTools` Read, Glob, Grep,
+  Agent/Task (its two reviewer agents), WebFetch (style guides), and read-only `git`
+  (`diff`, `log`, `show`, `status`, `rev-parse`, `merge-base`, `branch`, `ls-files`, `grep`,
+  `blame`) and `gh pr` (`view`, `diff`, `list`, `checks`); `--disallowedTools` Edit, Write,
+  NotebookEdit, `git push/commit/merge/rebase/reset/checkout`, `gh pr
+  merge/comment/review/edit/close` and `gh api`. The deny list also beats any allow rule in
+  matt's own settings. Anything else is refused in `-p` mode.
+- **Completion.** A review is finished when its process exits. `reviews.finalise` reads
+  the log's final JSON result: success is `done`, with `findings` = the result text
+  verbatim; an error result is `failed` with its subtype; no result at all (the process
+  died) is `failed`, "the review process ended without a result". It runs whenever the
+  broker reads a record, and from `broker/summarize.py`'s 10-minute cron run
+  (`finalise_all`, before the summaries), so a review finishes on the board even when the
+  broker that started it restarted. A record stores the pid and its `/proc` start time, so
+  a reused pid isn't mistaken for the review.
+- **Records.** `~/jobs/reviews/<owner>_<repo>_<n>.json` (owners can't contain `_`, so the
+  stem names one PR) = `{key, url, sessionId, branch, state, startedAt, finishedAt, pid,
+  pidStart, findings, error}`, and the CLI's output in `<owner>_<repo>_<n>.log`. Directory
+  0700, files 0600, matt's, never mounted. A retry overwrites both.
+- **Web.** The web asks `reviews` (prKeys, at most 300) itself for the PRs joined to the
+  board's sessions (it isn't in `BROKER_ACTIONS`), caches it 5 s, and asks again at once
+  after a `review`; a failed ask keeps the last answer on show with `reviewsError`. Each
+  task gets `review`: `{action: run|retry|null, pr, state, startedAt, finishedAt, findings,
+  error, url}`, or null when there's nothing to show. The findings are plain text through
+  `textContent`, line breaks kept.
+- **Logs and audit.** The audit line names the session, never the findings. The broker
+  logs the PR key, session id prefix and pid; summarize.py logs counts.
+- **Lifetime.** A review launched by the broker lives in `jobs-broker.service`'s cgroup.
+  The unit has the default `KillMode=control-group`, so `systemctl restart jobs-broker`
+  (or stop) kills a running review, as it does Start now agents; the finaliser then marks
+  it failed and the card offers a retry. Restart the broker when no review is running. The
+  unit's `MemoryMax=2G` and `TasksMax=256` are shared with them, and `ReadOnlyPaths`
+  makes `~/apps/jobs` read-only to a review of a jobs PR (it only reads).
 
 ## 10. Build order
 

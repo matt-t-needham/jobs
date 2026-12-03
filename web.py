@@ -23,6 +23,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 import auth
 import collector
 import config
+from broker import reviews as REVIEWS
 from broker import summarize
 
 log = logging.getLogger("jobs")
@@ -30,14 +31,16 @@ STATIC = Path(__file__).parent / "static"
 SNAPSHOT_KEYS = ("version", "machine", "site", "generatedAt", "claudeVersions", "projects", "tasks", "warnings")
 KEEPALIVE_SECONDS = 15
 # What the web joins onto each task and onto the view (DESIGN.md §9b).
-TASK_JOIN_KEYS = ("summary", "prs", "inbox")
-VIEW_JOIN_KEYS = ("cards", "prsError", "queue", "inboxError")
+TASK_JOIN_KEYS = ("summary", "prs", "inbox", "review")
+VIEW_JOIN_KEYS = ("cards", "prsError", "queue", "inboxError", "reviewsError")
 BROKER_CACHE_S = 60      # how long the broker's PR and todo lists are reused
 INBOX_CACHE_S = 3        # redirect states move on a session's tool calls, so look often
+REVIEWS_CACHE_S = 5      # a review's state changes when its process ends
 SUMMARY_RELOAD_S = 2     # how often the summaries directory is looked at again
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SESSION_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 INBOX_MAX_SESSIONS = 300   # the broker's own cap (broker.INBOX_MAX_SESSIONS)
+REVIEWS_MAX_KEYS = 300     # the broker's own cap (broker.REVIEWS_MAX_KEYS)
 
 CSP = "; ".join([
     "default-src 'none'",
@@ -284,13 +287,17 @@ class BrokerList:
             self.items, self.error = [], str(resp.get("error") or f"the broker sent no {self.action} list")[:200]
 
 
-class Inboxes:
-    """The redirect inboxes of the sessions on the board (broker `inbox`), reused for
-    INBOX_CACHE_S and asked again at once after a redirect. Keyed by session id."""
+class BrokerLookup:
+    """Per-item records the web asks the broker for itself, for what's on the board: the
+    redirect inboxes (`inbox`, by session id) and the fresh-eyes reviews (`reviews`, by PR
+    key). Reused for `cache_s` and asked again at once after a write (`expire`). A failed
+    ask keeps the last answer on show, with `error` saying it may be stale."""
 
-    def __init__(self, socket_path: str) -> None:
-        self.socket_path = socket_path
-        self.by_session: Dict[str, Dict[str, Any]] = {}
+    def __init__(self, socket_path: str, action: str, ask: str, reply: str, id_field: str,
+                 cache_s: float, limit: int) -> None:
+        self.socket_path, self.action, self.ask, self.reply = socket_path, action, ask, reply
+        self.id_field, self.cache_s, self.limit = id_field, cache_s, limit
+        self.by_id: Dict[str, Dict[str, Any]] = {}
         self.error: Optional[str] = None
         self._at = float("-inf")
         self._busy = False
@@ -298,29 +305,35 @@ class Inboxes:
     def expire(self) -> None:
         self._at = float("-inf")
 
-    async def ensure(self, token: str, session_ids: List[str]) -> None:
-        if not self.socket_path or self._busy or time.monotonic() - self._at < INBOX_CACHE_S:
+    async def ensure(self, token: str, ids: List[str]) -> None:
+        if not self.socket_path or self._busy or time.monotonic() - self._at < self.cache_s:
             return
-        if not session_ids:
-            self.by_session, self.error = {}, None
+        if not ids:
+            self.by_id, self.error = {}, None
             return
         self._busy = True
         try:
             resp = await asyncio.to_thread(broker_call, self.socket_path, {
-                "action": "inbox", "token": token, "sessionIds": session_ids[:INBOX_MAX_SESSIONS]})
+                "action": self.action, "token": token, self.ask: ids[:self.limit]})
         finally:
             self._busy = False
         self._at = time.monotonic()
-        rows = resp.get("sessions")
+        rows = resp.get(self.reply)
         if resp.get("ok") and isinstance(rows, list):
-            self.by_session = {r["sessionId"]: r for r in rows
-                               if isinstance(r, dict) and isinstance(r.get("sessionId"), str)}
+            self.by_id = {r[self.id_field]: r for r in rows
+                          if isinstance(r, dict) and isinstance(r.get(self.id_field), str)}
             self.error = None
         else:
-            # Keep the last answer on show, but say it may be stale: never an empty inbox
-            # passed off as one where nothing is waiting.
-            self.error = str(resp.get("error") or "the broker sent no inbox list")[:200]
+            # Never an empty answer passed off as one where there's nothing to show.
+            self.error = str(resp.get("error") or f"the broker sent no {self.action} list")[:200]
 
+
+def inboxes_lookup(socket_path: str) -> BrokerLookup:
+    return BrokerLookup(socket_path, "inbox", "sessionIds", "sessions", "sessionId", INBOX_CACHE_S, INBOX_MAX_SESSIONS)
+
+
+def reviews_lookup(socket_path: str) -> BrokerLookup:
+    return BrokerLookup(socket_path, "reviews", "prKeys", "reviews", "key", REVIEWS_CACHE_S, REVIEWS_MAX_KEYS)
 
 
 def inbox_view(rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -331,6 +344,53 @@ def inbox_view(rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if isinstance(m, dict) and isinstance(m.get("id"), str) and isinstance(m.get("text"), str):
             msgs.append({k: m.get(k) for k in ("id", "at", "text", "state", "deliveredAt", "via", "ackedAt")})
     return {"messages": msgs, "error": rec.get("error") if isinstance(rec.get("error"), str) else None}
+
+
+def pr_keys(task: Dict[str, Any]) -> List[str]:
+    """`owner/repo#n` of each of the session's PRs (joined by head branch)."""
+    items = (task.get("prs") or {}).get("items") or []
+    return [k for k in (REVIEWS.key_of(p["url"]) for p in items if isinstance(p.get("url"), str)) if k]
+
+
+def board_pr_keys(tasks: List[Dict[str, Any]], prs: "BrokerList") -> List[str]:
+    """The PRs on the board: each session's, joined by head branch as its card shows them."""
+    by_folder = {r["folder"]: r for r in prs.items if isinstance(r.get("folder"), str)}
+    keys: List[str] = []
+    for t in tasks:
+        entry = by_folder.get(t["repo"]) if isinstance(t.get("repo"), str) else None
+        keys.extend(pr_keys({"prs": session_prs(t, entry)}))
+    return list(dict.fromkeys(keys))
+
+
+def review_view(task: Dict[str, Any], records: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The fresh-eyes review block of a session card (DESIGN.md §9e), or None when there's
+    nothing to show. A review of any of the session's PRs is shown. `action` is what the
+    card offers: "run" only when the session said it's ready for review, it has an open PR
+    and that PR has no review; "retry" in the same case when its review failed (a failed
+    run produced no review). A running or done review offers nothing: once per PR."""
+    items = (task.get("prs") or {}).get("items") or []
+    open_pr = next((p for p in items if p.get("state") == "OPEN" and p.get("url")), None)
+    open_key = REVIEWS.key_of(open_pr["url"]) if open_pr else None
+    open_rec = records.get(open_key) if open_key else None
+    action = None
+    if task.get("readyForReview") is True and open_key is not None:
+        if open_rec is None:
+            action = "run"
+        elif open_rec.get("state") == REVIEWS.FAILED:
+            action = "retry"
+    rec = open_rec or next((records[k] for k in pr_keys(task) if k in records), None)
+    if rec is None and action is None:
+        return None
+    out: Dict[str, Any] = {"action": action, "pr": open_pr.get("number") if open_pr else None,
+                           "state": None, "startedAt": None, "finishedAt": None, "findings": None,
+                           "error": None, "url": None}
+    if rec is not None:
+        out.update(state=rec.get("state") if rec.get("state") in REVIEWS.STATES else None,
+                   startedAt=_ms(rec.get("startedAt")), finishedAt=_ms(rec.get("finishedAt")),
+                   findings=rec.get("findings") if isinstance(rec.get("findings"), str) else None,
+                   error=str(rec["error"])[:300] if rec.get("error") else None,
+                   url=rec.get("url") if isinstance(rec.get("url"), str) and REVIEWS.key_of(rec["url"]) else None)
+    return out
 
 
 def _repo_url(entry: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -403,8 +463,10 @@ def queue_view(tasks: List[Dict[str, Any]], sorts: Dict[str, Dict[str, Any]],
 def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
            projects: Dict[str, Dict[str, Any]], prs: BrokerList,
            sorts: Optional[Dict[str, Dict[str, Any]]] = None,
-           todos: Optional[BrokerList] = None, inboxes: Optional[Inboxes] = None) -> Dict[str, Any]:
-    """The view plus each task's summary, PRs and redirects, one card per project, and the queue."""
+           todos: Optional[BrokerList] = None, inboxes: Optional[BrokerLookup] = None,
+           reviews: Optional[BrokerLookup] = None) -> Dict[str, Any]:
+    """The view plus each task's summary, PRs, redirects and review, one card per project,
+    and the queue."""
     by_folder = {r["folder"]: r for r in prs.items if isinstance(r.get("folder"), str)}
     tasks = []
     cards: Dict[str, Dict[str, Any]] = {}
@@ -412,7 +474,8 @@ def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
         entry = by_folder.get(t["repo"]) if isinstance(t.get("repo"), str) else None
         t = dict(t, summary=summary_view(sessions.get(t.get("id")), t.get("contextHash")),
                  prs=session_prs(t, entry),
-                 inbox=inbox_view(inboxes.by_session.get(t.get("id"))) if inboxes else None)
+                 inbox=inbox_view(inboxes.by_id.get(t.get("id"))) if inboxes else None)
+        t["review"] = review_view(t, reviews.by_id if reviews else {})
         tasks.append(t)
         key = summarize.project_key(t)
         if key is None:
@@ -433,13 +496,14 @@ def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
         card["summary"] = summary_view(projects.get(key), summarize.rollup_hash(good) if good else None)
     return dict(base, tasks=tasks, cards=list(cards.values()), prsError=prs.error,
                 queue=queue_view(tasks, sorts or {}, todos),
-                inboxError=inboxes.error if inboxes else None)
+                inboxError=inboxes.error if inboxes else None,
+                reviewsError=reviews.error if reviews else None)
 
 
 # What the page may ask the broker, and the request fields that go through. A new
 # broker action is added here and in the broker's own dispatch table.
-# `inbox` isn't here: the web asks for it itself, for the sessions on the board.
-BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs", "redirect")
+# `inbox` and `reviews` aren't here: the web asks for them itself, for what's on the board.
+BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs", "redirect", "review")
 BROKER_FIELDS = ("project", "todoId", "expected", "to", "expectedText", "text", "why", "notes", "sessionId")
 
 
@@ -480,12 +544,13 @@ def create_app(store: Store) -> FastAPI:
                               missing_ok=True)
     prs = BrokerList(config.BROKER_SOCKET, "prs", "repos")
     todos = BrokerList(config.BROKER_SOCKET, "todos", "projects")
-    inboxes = Inboxes(config.BROKER_SOCKET)
+    inboxes = inboxes_lookup(config.BROKER_SOCKET)
+    reviews = reviews_lookup(config.BROKER_SOCKET)
 
     def current() -> Dict[str, Any]:
         sessions, projects = summaries.load()
         sorts, _ = sort_files.load()
-        return joined(view(store.get(), time.time()), sessions, projects, prs, sorts, todos, inboxes)
+        return joined(view(store.get(), time.time()), sessions, projects, prs, sorts, todos, inboxes, reviews)
 
     async def refresh(visitor: str) -> None:
         await prs.ensure(visitor)
@@ -494,6 +559,7 @@ def create_app(store: Store) -> FastAPI:
         ids = [t["id"] for t in view(store.get(), time.time())["tasks"]
                if isinstance(t.get("id"), str) and SESSION_UUID.fullmatch(t["id"])]
         await inboxes.ensure(visitor, ids)
+        await reviews.ensure(visitor, board_pr_keys(view(store.get(), time.time())["tasks"], prs))
 
     def token(request: Request) -> str:
         return request.headers.get("cf-access-jwt-assertion", "")
@@ -548,6 +614,8 @@ def create_app(store: Store) -> FastAPI:
             todos.expire()   # the queue's not-ready todos follow a write at once
         if action == "redirect":
             inboxes.expire()   # the card shows the new message as queued on the next push
+        if action == "review":
+            reviews.expire()   # and a started review as running
         status = resp.pop("status", 200) if not resp.get("ok") else 200
         return JSONResponse(resp, status_code=status, headers={"Cache-Control": "no-store"})
 

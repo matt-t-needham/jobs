@@ -142,6 +142,8 @@ def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(local, monke
     def fake(socket_path, req):
         if req["action"] == "todos":
             return {"ok": True, "projects": []}
+        if req["action"] == "reviews":
+            return {"ok": True, "reviews": []}
         assert req == {"action": "prs", "token": "visitor-jwt"}
         pr = {"title": "t", "url": "https://github.com/o/jobs/pull/1", "draft": False, "updatedAt": 1}
         return {"ok": True, "repos": [
@@ -300,3 +302,42 @@ def _wait(cond, timeout=2.0):
             return
         time.sleep(0.02)
     raise AssertionError("condition not met")
+
+
+def test_review_button_only_with_the_flag_and_only_once_per_pr(local, monkeypatch):
+    """Run is offered when the session says it's ready and its open PR has no review; a
+    running or done review offers nothing; a failed one offers a retry."""
+    monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
+    pr = {"title": "t", "draft": False, "updatedAt": 1, "state": "OPEN"}
+    records = {"o/jobs#2": {"key": "o/jobs#2", "state": "running", "startedAt": 1},
+               "o/jobs#3": {"key": "o/jobs#3", "state": "done", "findings": "ship it\nnits: none"},
+               "o/jobs#4": {"key": "o/jobs#4", "state": "failed", "error": "ended without a result"}}
+    asked = []
+
+    def fake(socket_path, req):
+        if req["action"] == "reviews":
+            asked.append(sorted(req["prKeys"]))
+            return {"ok": True, "reviews": [records[k] for k in req["prKeys"] if k in records]}
+        if req["action"] == "prs":
+            return {"ok": True, "repos": [{"project": "jobs", "repo": "o/jobs", "folder": "jobs", "error": None,
+                                           "prs": [pr | {"number": n, "branch": f"b{n}",
+                                                         "url": f"https://github.com/o/jobs/pull/{n}"}
+                                                   for n in (1, 2, 3, 4)]}]}
+        return {"ok": True, "projects": [], "sessions": []}
+
+    monkeypatch.setattr(web, "broker_call", fake)
+    store = web.Store()
+    store.set(snap(tasks=[task(id="unflagged", repo="jobs", branch="b1"),
+                          task(id="fresh", repo="jobs", branch="b1", readyForReview=True),
+                          task(id="nopr", repo="jobs", branch="none", readyForReview=True),
+                          task(id="running", repo="jobs", branch="b2", readyForReview=True),
+                          task(id="done", repo="jobs", branch="b3", readyForReview=True),
+                          task(id="failed", repo="jobs", branch="b4", readyForReview=True)]))
+    body = client(store).get("/api/state").json()
+    got = {t["id"]: t["review"] for t in body["tasks"]}
+    assert asked == [["o/jobs#1", "o/jobs#2", "o/jobs#3", "o/jobs#4"]]
+    assert got["unflagged"] is None and got["nopr"] is None
+    assert got["fresh"]["action"] == "run" and got["fresh"]["state"] is None
+    assert got["running"]["action"] is None and got["running"]["state"] == "running"
+    assert got["done"]["action"] is None and got["done"]["findings"] == "ship it\nnits: none"
+    assert got["failed"]["action"] == "retry"

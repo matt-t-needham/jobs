@@ -8,7 +8,8 @@ session it acts for is the one whose pid is this process's parent
 - report_status: the card lands in cards/<sessionId>.json, which the collector merges
   into the task (DESIGN.md §3). Its `ack: [messageId]` marks redirects from Matt that
   hook.py delivered as acknowledged, in ~/jobs/inbox/<sessionId>.jsonl (DESIGN.md §9d);
-  an ack alone leaves the card untouched.
+  an ack alone leaves the card untouched. `ready_for_review: true` offers Matt a fresh-eyes
+  review of the session's PR on the board (DESIGN.md §9e).
 - add_todo: appends a not-ready item (state 0) to ## Pending of
   <todosDir>/<project>.md, By `agent:<project>/<session name>`, under the todos lock, and
   commits it as the broker does (DESIGN.md §12). todosDir and todosRepo come from
@@ -37,7 +38,7 @@ BLOCKED_ON = ("you", "limit", "ci", "deploy", "task", "other")
 MAX_STEPS = 20
 MAX_TEXT = 300
 MAX_ACKS = 20
-CARD_FIELDS = ("goal", "steps", "now", "blocked")
+CARD_FIELDS = ("goal", "steps", "now", "blocked", "ready_for_review")
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 TOOL = {
@@ -48,7 +49,9 @@ TOOL = {
         "blocked is null when you're not blocked, otherwise {on, why}: on is 'you' when you're "
         "waiting for the person, 'limit' for a usage or rate limit, 'ci', 'deploy', 'task' "
         "(another task) or 'other'. When a message from Matt via the jobs board reaches you, "
-        "acknowledge it with ack: [its id]."
+        "acknowledge it with ack: [its id]. Set ready_for_review: true once you believe the work "
+        "is finished and its pull request is open: the board then offers Matt a fresh-eyes "
+        "review of that PR. Any later report without it clears it."
     ),
     "inputSchema": {
         "type": "object",
@@ -76,6 +79,10 @@ TOOL = {
                         "required": ["on"],
                     },
                 ],
+            },
+            "ready_for_review": {
+                "type": "boolean",
+                "description": "True when the work is finished and its PR is ready for a fresh-eyes review.",
             },
             "ack": {
                 "type": "array",
@@ -144,11 +151,15 @@ def validate(args: Any) -> Dict[str, Any]:
         if not isinstance(blocked, dict) or blocked.get("on") not in BLOCKED_ON:
             raise CardError(f"blocked must be null or {{on, why}} with on one of {', '.join(BLOCKED_ON)}")
         blocked = {"on": blocked["on"], "why": _text(blocked.get("why"), "blocked.why")}
+    ready = args.get("ready_for_review", False)
+    if not isinstance(ready, bool):
+        raise CardError("ready_for_review must be a boolean")
     return {
         "goal": _text(args.get("goal"), "goal"),
         "now": _text(args.get("now"), "now"),
         "steps": steps if raw_steps is not None else None,
         "blocked": blocked,
+        "readyForReview": ready,
     }
 
 
