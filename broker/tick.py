@@ -3,7 +3,8 @@
 
 Cron runs this every ten minutes from 22:00 to 04:50, as matt. It acts once per
 five-hour usage window: at the first run after the window begins, when that window began
-after 22:00 local time. Then, in order:
+after 22:00 local time. It remembers when the last window it saw resets (tick.json) and
+does nothing, not even the usage call, until that time has passed. Then, in order:
 
   1. Checks the subscription usage (`claude -p /usage`). It starts nothing if the week is at
      or above WEEK_LIMIT_PCT, or the current 5-hour session is at or above SESSION_LIMIT_PCT
@@ -120,6 +121,15 @@ def due(start: datetime, now: datetime, last_handled: Optional[int]) -> bool:
     if night > now:
         night -= timedelta(days=1)
     return start >= night and start <= now and int(start.timestamp()) != last_handled
+
+
+def reset_passed(resets: Any, now: datetime) -> bool:
+    """True when the cached end of the last window seen has passed, or there's none. A value
+    further ahead than one window can't be a window's end, so it doesn't count."""
+    if not isinstance(resets, int) or isinstance(resets, bool):
+        return True
+    ts = now.timestamp()
+    return not (ts < resets <= ts + SESSION_WINDOW.total_seconds())
 
 
 def usage_block(usage: Usage) -> Optional[str]:
@@ -247,18 +257,23 @@ def main(argv: Optional[List[str]] = None,
     # Once per window: the window must have begun after NIGHT_START_HOUR, and not been handled.
     tick_file = state_dir / "tick.json"
     tick_state = json.loads(tick_file.read_text()) if tick_file.exists() else {}
+    if not reset_passed(tick_state.get("resets"), now):
+        return 0  # the last window seen hasn't ended: no usage call, nothing to do
     try:
         usage_now = usage_of()
         start = window_start(usage_now, now)
     except RuntimeError as e:
         print(f"FAILED: cannot read the usage, so nothing is started: {e}")
         return 1
-    if not due(start, now, tick_state.get("window")):
-        return 0  # not this window; quiet, because cron runs this every ten minutes
-
-    tick_state["window"] = int(start.timestamp())
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # With no window running, the one this run handles (or the agents it starts) begins now.
+    tick_state["resets"] = int((start + SESSION_WINDOW).timestamp())
+    is_due = due(start, now, tick_state.get("window"))
+    if is_due:
+        tick_state["window"] = int(start.timestamp())
     tick_file.write_text(json.dumps(tick_state))
+    if not is_due:
+        return 0  # not this window; quiet, because cron runs this every ten minutes
     print(f"WINDOW {start.isoformat()}: session {usage_now.session}%, week {usage_now.week}%")
 
     why = usage_block(usage_now)

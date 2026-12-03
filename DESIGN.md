@@ -16,10 +16,10 @@ a documented API, so it can change between Claude Code releases (see §7).
 
 | Source | What it gives | Notes |
 |---|---|---|
-| `sessions/<pid>.json` | One file per live Claude Code process: `pid`, `pidDomain`, `sessionId`, `cwd`, `kind` (`interactive` / `bg`), `name`, `status` (`busy`, `idle`, …), `statusUpdatedAt`, `version`, `procStart`, `startedAt` | The main list of what is running. A file can outlive its process, so check that the pid is alive and that `procStart` still matches (pids are reused). `pidDomain` says which pid namespace the pid belongs to: ignore files from a domain other than our own rather than marking them dead. |
-| `jobs/<id>/state.json` | Background jobs only: `sessionId`, `cwd`, `name`, `state` (`working` / `blocked` / `done`), `detail`, `needs` (what it is waiting on you for), `suggestedReply`, `children` (subagent fan-out), `tokens`, `cliVersion` | The best status signal. `needs` is the "what does it want from me" line on a tile. Join to sessions by `sessionId`; an interactive session file carries no job id. |
+| `sessions/<pid>.json` | One file per live Claude Code process: `pid`, `pidDomain`, `sessionId`, `cwd`, `kind` (`interactive` / `bg`), `name`, `status` (`busy`, `idle`, …), `statusUpdatedAt`, `version`, `procStart`, `startedAt`, `jobId` (and sometimes `parkedJobId`) | The main list of what is running. A file can outlive its process, so check that the pid is alive and that `procStart` still matches (pids are reused). `pidDomain` says which pid namespace the pid belongs to: ignore files from a domain other than our own rather than marking them dead. |
+| `jobs/<id>/state.json` | Background jobs only: `sessionId`, `cwd`, `name`, `state` (`working` / `blocked` / `done`), `detail`, `needs` (what it is waiting on you for), `suggestedReply`, `children` (subagent fan-out), `tokens`, `cliVersion` | The best status signal. `needs` is the "what does it want from me" line on a tile. Join to sessions by the session file's `jobId` (else `parkedJobId`), falling back to `sessionId`: a resumed session has a new `sessionId` but keeps its `jobId`. |
 | `jobs/<id>/timeline.jsonl` | State history with timestamps and one-line details | Gives "last did X, N min ago" and progress over time. |
-| `projects/<encoded-cwd>/<sessionId>.jsonl` | Full transcript; its tail holds `cost-state` (cost, tokens, model, duration) | Large. Read only the tail, and only for metadata. Also covers sessions that have ended, for history. |
+| `projects/<encoded-cwd>/<sessionId>.jsonl` | Full transcript; its tail holds `cost-state` (cost, tokens, model, duration) | Large. Read only the tail, and only for metadata. Also the history: a top-level transcript changed in the last 14 days whose head records carry `entrypoint: "cli"` is a session started at a terminal, listed as ended when nothing else claims it. `sdk-cli` is `claude -p` (the broker, the tick, summaries) and is never listed. The head (entrypoint, `cwd`) is read once per file. |
 | `projects/<encoded-cwd>/<sessionId>/` | Subagent transcripts for that session | Optional: count subagents still running. |
 | `stats-cache.json`, `policy-limits.json` | Usage and plan limits | For a usage-limit panel. |
 | `gh-pr-status-cache.json` | PR status Claude Code has already looked up | Could mark a task "done" on merge without calling GitHub ourselves. |
@@ -75,8 +75,7 @@ subproject (bix-ai, health, …):
 `"repo": "first-dir"` takes the first path segment under the match as the tile's repo label,
 which suits a monorepo of independent projects; otherwise (`"git"`, the default) it is the nearest directory with a `.git` entry.
 Other settings, with defaults: `claudeDir` (`~/.claude`), `stalledMinutes` (10),
-`doneHideMinutes` (60), `deadHideMinutes` (60), `jobMaxAgeHours` (168), `pollSeconds` (2),
-`heartbeatSeconds` (30). Sessions started at a project's root need no special handling. Adding a project is
+`deadHideMinutes` (60), `pollSeconds` (2), `heartbeatSeconds` (30). Sessions started at a project's root need no special handling. Adding a project is
 one more rule.
 
 ### Status: one enum, many sources
@@ -90,8 +89,14 @@ fields:
 | `working` | job `working`, or session `busy` / `running`, or session `idle` but its transcript written > 10 s after that status (the session file lags mid-turn on 2.1.327) | Making progress. |
 | `stalled` | `working` but no transcript write for > N minutes | Possibly hung. |
 | `idle` | session `idle`, no job need | Finished its turn, nothing asked. |
-| `done` | job `done` (PR merge from `gh-pr-status-cache.json`: not built yet) | Finished. Shown for a while, then hidden. |
+| `done` | job `done` with no live process, a transcript from the history (§1) with no session file, or `dead` for longer than `deadHideMinutes` | Ended. |
 | `dead` | session file present but pid gone (same `pidDomain`) | Crashed or killed without cleanup. |
+
+A job's `done` never hides a live process: while the pid is alive, the session and hooks
+give the status. Job `blocked` and `working` still win over the session.
+
+**Retention, one rule.** A task with no live process stays listed until its last activity
+is 14 days old, then drops off. A merged PR doesn't remove it: the card is the record.
 
 The enum is the contract between the collector and the UI. How each status looks is in §8.
 
@@ -132,7 +137,10 @@ manager, because §4 runs them in different shapes on different machines.
     `procStart` format there is unverified.
   - *Old jobs.* `jobs/<id>/state.json` files stay for months (one from May still says
     `working`), so a job with no live session shows only while `updatedAt` is within
-    `jobMaxAgeHours`.
+    the 14-day retention.
+  - *History.* Each poll also stats the top-level transcripts under `projects/` and lists
+    the recent `cli` ones that no session or job claims (§1). The entrypoint is read from
+    a file's head once and cached by path, so a poll reads no transcript twice.
   - *Store* is in memory, rebuilt from disk on start. A small SQLite or JSONL history can
     come later if we want "what did I do this week".
   - It needs **no network access at all**.
@@ -553,8 +561,8 @@ Every write is a compare-and-set: the caller names the state it saw, and a stale
 refused, so an agent and the board can't both move the same item. Item identity is the
 text, with a suffix when two items share it, so an id survives a state change.
 
-**Cron tick.** Once a day for each of three projects (not yet chosen), a user-level cron
-entry starts the project agent. It takes the oldest approved item (state 1), moves it to
+**Cron tick.** Once per night-time usage window, for up to three projects, a user-level
+cron entry starts the project agent (built: see below). It takes the oldest approved item (state 1), moves it to
 2, and works it in its own worktree. The tick does nothing when no item is approved.
 Not built: which projects, and the crontab line, are Matt's to set.
 
@@ -575,9 +583,15 @@ usage credits. The page offers no choice. Revisit when credits or the subscripti
 `todos`, `todo_set` and `prs`, and the board's Projects view with the todo list and PR
 links.
 
-**Built: the daily tick** (`broker/tick.py`, cron as matt, at 22:30 each day). It first reads
-the subscription usage from `claude -p /usage`. If the week is above 75% or the current
-session is above 85%, or the usage can't be read, it starts nothing. Otherwise it closes any
+**Built: the nightly tick** (`broker/tick.py`, cron as matt). Cron runs it every 10 minutes
+from 22:00 to 04:50, and it acts once per 5-hour usage window: at the first run after a
+window begins, when that window began at or after 22:00. Each usage check is a `claude -p
+/usage` run, so the tick keeps the end of the last window it saw (`resets` in
+`~/jobs/broker/tick.json`) and does nothing, not even the usage check, until that time has
+passed: one check per window, not 42 a night. With no window running, the window it
+handles begins at that run. When it acts, it reads the usage first. If the week is above
+75% or the current session is at or above 80%, or the usage can't be read, it starts
+nothing. Otherwise it closes any
 in-progress todo whose `todo-<id>` PR has merged (2→3), then starts at most three agents,
 one per project with no item in progress, each on that project's oldest approved todo
 (1→2). At most `MAX_RUNNING` (3) agents that this tick started run at once; agents

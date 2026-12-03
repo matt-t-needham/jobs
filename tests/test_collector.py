@@ -96,12 +96,12 @@ def test_prefix_without_separator_does_not_match(env):
     assert Collector(env["cfg"]).snapshot()["tasks"] == []
 
 
-def test_dead_pid_is_dead_then_hidden(env):
+def test_dead_pid_is_dead_then_done(env):
     session(env, DEAD_PID, "s1", env["home"] / "apps")
     assert tasks(Collector(env["cfg"]).snapshot())["s1"]["status"] == "dead"
     session(env, DEAD_PID, "s1", env["home"] / "apps", statusUpdatedAt=NOW - 120 * MIN,
             updatedAt=NOW - 120 * MIN)
-    assert Collector(env["cfg"]).snapshot()["tasks"] == []
+    assert tasks(Collector(env["cfg"]).snapshot())["s1"]["status"] == "done"
 
 
 def test_reused_pid_with_other_start_time_is_dead(env):
@@ -135,8 +135,24 @@ def test_job_overrides_session_status(env):
 
 
 def test_old_jobs_are_hidden(env):
-    job(env, "j1", "s1", env["home"] / "apps", "working", updated_ms=NOW - 200 * 3_600_000)
+    # Job files stay for months, still saying working.
+    job(env, "j1", "s1", env["home"] / "apps", "working", updated_ms=NOW - collector.RETENTION_MS - MIN)
     assert Collector(env["cfg"]).snapshot()["tasks"] == []
+
+
+def test_resumed_session_keeps_its_job_by_job_id(env):
+    session(env, os.getpid(), "s-new", env["home"] / "apps", status="busy", kind="bg", jobId="j1")
+    job(env, "j1", "s-old", env["home"] / "apps", "blocked", needs="Merge it?")
+    snap = tasks(Collector(env["cfg"]).snapshot())
+    assert set(snap) == {"s-new"}
+    assert snap["s-new"]["name"] == "job j1"
+    assert snap["s-new"]["status"] == "needs-you"
+
+
+def test_done_job_does_not_hide_a_live_working_session(env):
+    session(env, os.getpid(), "s1", env["home"] / "apps", status="busy", kind="bg", jobId="j1")
+    job(env, "j1", "s1", env["home"] / "apps", "done")
+    assert tasks(Collector(env["cfg"]).snapshot())["s1"]["status"] == "working"
 
 
 def test_working_without_activity_is_stalled(env):
@@ -144,11 +160,25 @@ def test_working_without_activity_is_stalled(env):
     assert tasks(Collector(env["cfg"]).snapshot())["s1"]["status"] == "stalled"
 
 
-def test_done_hidden_after_window(env):
-    job(env, "j1", "s1", env["home"] / "apps", "done", updated_ms=NOW - 5 * MIN)
-    job(env, "j2", "s2", env["home"] / "apps", "done", updated_ms=NOW - 90 * MIN)
-    ids = set(tasks(Collector(env["cfg"]).snapshot()))
-    assert ids == {"s1"}
+def ended_transcript(env, sid, entrypoint, age_ms):
+    cwd = env["home"] / "apps" / "health"
+    tdir = env["claude"] / "projects" / str(cwd).replace("/", "-")
+    tdir.mkdir(exist_ok=True)
+    p = tdir / f"{sid}.jsonl"
+    p.write_text(json.dumps({"type": "mode"}) + "\n"
+                 + json.dumps({"type": "system", "entrypoint": entrypoint, "cwd": str(cwd)}) + "\n")
+    t = (NOW - age_ms) / 1000
+    os.utime(p, (t, t))
+
+
+def test_ended_terminal_sessions_listed_for_14_days_and_never_claude_p(env):
+    ended_transcript(env, "under", "cli", collector.RETENTION_MS - MIN)
+    ended_transcript(env, "over", "cli", collector.RETENTION_MS + MIN)
+    ended_transcript(env, "print", "sdk-cli", MIN)
+    snap = tasks(Collector(env["cfg"]).snapshot())
+    assert set(snap) == {"under"}
+    assert snap["under"]["status"] == "done"
+    assert snap["under"]["repo"] == "health"
 
 
 def test_snapshot_never_carries_unlisted_fields(env):
