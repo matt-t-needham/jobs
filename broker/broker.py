@@ -22,7 +22,6 @@ import re
 import socketserver
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # collector.py: iso_ms()
 import collector  # noqa: E402
 from broker import todos as TODOS  # noqa: E402  (the package is importable from the repo root inserted above)
+from broker import tick as TICK  # noqa: E402
 
 log = logging.getLogger("broker")
 
@@ -58,16 +58,19 @@ class Settings:
     repos: Dict[str, str] = field(default_factory=dict)  # project name -> GitHub owner/repo
     todos_repo: Optional[Path] = None  # the checkout that holds todosDir; changes are committed here
     project_dirs: Dict[str, str] = field(default_factory=dict)  # project name -> local folder
+    claude_bin: str = "claude"         # for Start now: the usage check and the agent
 
 
 class Broker:
-    ACTIONS = ("todos", "todo_set", "prs")
+    ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs")
 
-    def __init__(self, cfg: Settings, verify: Callable[[str], bool]) -> None:
+    def __init__(self, cfg: Settings, verify: Callable[[str], bool],
+                 usage: Optional[Callable[[], "TICK.Usage"]] = None) -> None:
         cfg.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cfg = cfg
         self.verify = verify
-        self.todo_lock = threading.Lock()   # one writer at a time for the todo files
+        # Start now's usage check: the tick's own (`claude -p /usage`), unless a test passes one.
+        self.usage = usage or (lambda: TICK.read_usage(cfg.claude_bin))
         self.pr_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     def dispatch(self, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -110,34 +113,108 @@ class Broker:
                 projects.append({"name": name, "items": [], "error": f"cannot read the todo file: {e.strerror}"})
                 continue
             projects.append({"name": name, "error": None, "items": [
-                {"id": i.id, "state": i.state, "text": i.text, "section": i.section} for i in items]})
+                {"id": i.id, "state": i.state, "text": i.text, "section": i.section,
+                 "author": i.author, "why": i.why, "notes": i.notes} for i in items]})
         return {"projects": projects}
 
-    def _todo_set(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        project, item_id = req.get("project"), req.get("todoId")
-        expected, to = req.get("expected"), req.get("to")
-        if not (isinstance(project, str) and isinstance(item_id, str)
-                and isinstance(expected, int) and isinstance(to, int)
-                and not isinstance(expected, bool) and not isinstance(to, bool)):
-            raise BrokerError("project, todoId and the integer states expected and to are needed", 400)
+    def _project_path(self, req: Dict[str, Any]) -> Tuple[str, Path]:
+        project = req.get("project")
+        if not isinstance(project, str):
+            raise BrokerError("project is needed", 400)
         files = self._todo_files()
         if project not in files:
             raise BrokerError("no such project", 404)
-        path = files[project]
-        with self.todo_lock:
+        return project, files[project]
+
+    def _write(self, project: str, path: Path, change: Callable[[str], str], message: str) -> None:
+        """Read, change and replace one todo file under the todos lock, then commit it.
+        A TodoError (stale view, bad field) is a 409 and leaves the file alone."""
+        assert self.cfg.todos_dir is not None  # _todo_files refused already
+        with TODOS.locked(self.cfg.todos_dir):
             try:
-                text = path.read_text()
-                updated = TODOS.set_state(text, item_id, expected, to)
+                updated = change(path.read_text())
             except TODOS.TodoError as e:
                 raise BrokerError(str(e), 409)
             TODOS.write_atomic(path, updated)
             if self.cfg.todos_repo is not None:
                 try:
-                    TODOS.commit_file(self.cfg.todos_repo, path, f"todos: {project} -> {TODOS.STATES[to]}")
+                    TODOS.commit_file(self.cfg.todos_repo, path, message)
                 except TODOS.CommitError as e:
                     # The file is changed on disk; say so, so nobody assumes it was committed.
                     raise BrokerError(f"saved, but not committed: {e}", 500)
+
+    @staticmethod
+    def _state(req: Dict[str, Any], key: str) -> int:
+        v = req.get(key)
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise BrokerError(f"{key} must be an integer state", 400)
+        return v
+
+    def _todo_set(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        project, path = self._project_path(req)
+        item_id = req.get("todoId")
+        if not isinstance(item_id, str):
+            raise BrokerError("todoId is needed", 400)
+        expected, to = self._state(req, "expected"), self._state(req, "to")
+        self._write(project, path, lambda text: TODOS.set_state(text, item_id, expected, to),
+                    f"todos: {project} -> {TODOS.STATES.get(to, to)}")
         return {"project": project, "todoId": item_id, "state": to}
+
+    def _todo_add(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """A new item from the board: not ready (0), By Matt."""
+        project, path = self._project_path(req)
+        new: Dict[str, str] = {}
+
+        def change(text: str) -> str:
+            out, new["id"] = TODOS.add_item(text, req.get("text"), TODOS.MATT,
+                                            why=req.get("why"), notes=req.get("notes"))
+            return out
+        self._write(project, path, change, f"todos: {project} + new item")
+        return {"project": project, "todoId": new["id"], "state": 0}
+
+    def _todo_edit(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """New text, Why and Notes for one item. The caller names the id, text and state it
+        saw; the id is a hash of the text, so the reply carries the new one."""
+        project, path = self._project_path(req)
+        item_id, old_text = req.get("todoId"), req.get("expectedText")
+        if not (isinstance(item_id, str) and isinstance(old_text, str)):
+            raise BrokerError("todoId and expectedText are needed", 400)
+        expected = self._state(req, "expected")
+        new: Dict[str, str] = {}
+
+        def change(text: str) -> str:
+            out, new["id"] = TODOS.edit_item(text, item_id, old_text, expected, req.get("text"),
+                                             req.get("why"), req.get("notes"))
+            return out
+        self._write(project, path, change, f"todos: {project} edit")
+        return {"project": project, "todoId": new["id"], "state": expected}
+
+    def _todo_start(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Start now: the project agent on one ready item, at once, under the tick's rules
+        (usage limits, MAX_RUNNING, one item in progress per project) and its code path."""
+        project, _path = self._project_path(req)
+        item_id = req.get("todoId")
+        if not isinstance(item_id, str):
+            raise BrokerError("todoId is needed", 400)
+        try:
+            why = TICK.usage_block(self.usage())
+        except RuntimeError as e:
+            raise BrokerError(f"not started: the usage can't be read ({e})", 503)
+        if why:
+            raise BrokerError(f"not started: {why}", 409)
+        assert self.cfg.todos_dir is not None
+        try:
+            entry, commit_error = TICK.start_ready(
+                project, item_id, todos_dir=self.cfg.todos_dir, todos_repo=self.cfg.todos_repo,
+                state_dir=self.cfg.state_dir, claude_bin=self.cfg.claude_bin,
+                project_dirs=self.cfg.project_dirs)
+        except TICK.StartRefused as e:
+            raise BrokerError(f"not started: {e}", 409)
+        except (RuntimeError, OSError) as e:
+            raise BrokerError(f"the agent could not start: {e}", 500)
+        if commit_error:
+            raise BrokerError(f"started, but the todo change wasn't committed: {commit_error}", 500)
+        return {"project": project, "todoId": item_id, "state": 2, "branch": entry["branch"]}
 
     def _prs(self, _req: Dict[str, Any]) -> Dict[str, Any]:
         """Each configured repo's pull requests, from gh as matt. Cached for PR_CACHE_S.
@@ -252,6 +329,7 @@ def load_settings(raw: Dict[str, Any]) -> Settings:
         repos=repos,
         todos_repo=Path(os.path.expanduser(raw["todosRepo"])) if raw.get("todosRepo") else None,
         project_dirs=raw.get("projectDirs", {}),
+        claude_bin=os.path.expanduser(raw.get("claudeBin", "~/.local/bin/claude")),
     )
 
 

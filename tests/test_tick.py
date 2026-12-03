@@ -21,7 +21,7 @@ def git(cwd, *args):
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    """Four projects with one approved todo each, real git remotes and clones, and a fake agent."""
+    """Four projects with one ready-to-start todo each, real git remotes and clones, and a fake agent."""
     monkeypatch.setenv("GIT_AUTHOR_NAME", "t")
     monkeypatch.setenv("GIT_AUTHOR_EMAIL", "t@example.invalid")
     monkeypatch.setenv("GIT_COMMITTER_NAME", "t")

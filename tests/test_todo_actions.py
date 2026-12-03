@@ -39,7 +39,7 @@ def test_todos_lists_projects_and_skips_guide(broker):
         (0, "Ask about retries"), (1, "Fix sync")]
 
 
-def test_approving_writes_the_file_and_a_stale_approval_is_refused(broker):
+def test_marking_ready_writes_the_file_and_a_stale_move_is_refused(broker):
     target = item_id(broker, "Ask about retries")
     r = call(broker, action="todo_set", project="jobs", todoId=target, expected=0, to=1)
     assert r["ok"] and r["state"] == 1
@@ -84,3 +84,32 @@ def test_pr_list_hides_old_merges_keeps_github_links_and_shows_errors(broker, mo
     monkeypatch.setattr(B.subprocess, "run", failing)
     repo = call(broker, action="prs")["repos"][0]
     assert repo["prs"] == [] and repo["error"] == "HTTP 401: bad credentials"
+
+
+def test_an_edit_from_a_stale_view_is_refused(broker):
+    target = item_id(broker, "Fix sync")
+    first = call(broker, action="todo_edit", project="jobs", todoId=target, expectedText="Fix sync",
+                 expected=1, text="Fix sync retries", why="", notes="")
+    assert first["ok"] and first["todoId"] != target   # the id follows the text
+    # A second tab still showing the old text: refused, and the first edit stands.
+    again = call(broker, action="todo_edit", project="jobs", todoId=first["todoId"],
+                 expectedText="Fix sync", expected=1, text="Something else", why="", notes="")
+    assert again["status"] == 409
+    assert "- [1] Fix sync retries" in (broker.cfg.todos_dir / "jobs.md").read_text()
+
+
+def test_start_now_refuses_when_the_project_already_has_an_item_in_progress(tmp_path):
+    from broker import tick as TICK
+    todos = tmp_path / "todos"
+    todos.mkdir()
+    text = "## Pending\n- [2] Being worked\n- [1] Ready one\n"
+    (todos / "jobs.md").write_text(text)
+    state = tmp_path / "state"
+    cfg = B.Settings(socket_path=state / "b.sock", state_dir=state, aud="aud", team="team",
+                     todos_dir=todos, project_dirs={"jobs": str(tmp_path)})
+    b = B.Broker(cfg, verify=lambda t: t == TOKEN,
+                 usage=lambda: TICK.Usage(session=0, week=0, session_resets=None))
+    r = call(b, action="todo_start", project="jobs", todoId=item_id(b, "Ready one"))
+    assert r["status"] == 409 and "already has an item in progress" in r["error"]
+    assert (todos / "jobs.md").read_text() == text
+    assert not (state / "agents.json").exists()

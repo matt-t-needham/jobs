@@ -146,8 +146,8 @@ async def event_stream(body: Callable[[], str], disconnected: Callable[[], Await
 
 # What the page may ask the broker, and the request fields that go through. A new
 # broker action is added here and in the broker's own dispatch table.
-BROKER_ACTIONS = ("todos", "todo_set", "prs")
-BROKER_FIELDS = ("project", "todoId", "expected", "to")
+BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs")
+BROKER_FIELDS = ("project", "todoId", "expected", "to", "expectedText", "text", "why", "notes")
 
 
 def broker_call(socket_path: str, req: Dict[str, Any]) -> Dict[str, Any]:

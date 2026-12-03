@@ -10,10 +10,13 @@ does nothing, not even the usage call, until that time has passed. Then, in orde
      or above WEEK_LIMIT_PCT, or the current 5-hour session is at or above SESSION_LIMIT_PCT
      (it must be below 80%), or the usage can't be read.
   2. Closes out in-progress todos whose PR has merged (2 -> 3).
-  3. Starts a project agent on the oldest approved todo of up to PROJECTS_PER_TICK
+  3. Starts a project agent on the oldest ready-to-start todo of up to PROJECTS_PER_TICK
      projects (1 -> 2). A project with an item already in progress is skipped. At most
-     MAX_RUNNING agents that this tick started are running at once; agents started by hand
-     don't count.
+     MAX_RUNNING agents started by the tick or by Start now are running at once; agents
+     started by hand don't count.
+
+The board's Start now (the broker's todo_start) uses the same rules and the same code:
+`usage_block(read_usage())`, then `start_ready`.
 
 An agent is `claude -p` (Opus) in its own git worktree, on branch todo-<id>. It implements
 the todo, opens a draft PR and stops. It never merges. Each state change is committed to the
@@ -42,7 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from broker import todos as TODOS  # noqa: E402
 
 PROJECTS_PER_TICK = 3
-MAX_RUNNING = 3            # agents this tick has started that are still running (not manual ones)
+MAX_RUNNING = 3            # agents started by the tick or Start now that are still running (not manual ones)
 SESSION_LIMIT_PCT = 80     # the 5-hour "Current session": start only while it is below this
 WEEK_LIMIT_PCT = 75        # "Current week (all models)": refuse above this
 SESSION_WINDOW = timedelta(hours=5)
@@ -66,15 +69,15 @@ class Usage:
 
 
 def pick(projects: Dict[str, List[TODOS.Item]], busy: set) -> List[Tuple[str, TODOS.Item]]:
-    """The oldest approved todo of each project that has none in progress, projects in name
-    order, at most PROJECTS_PER_TICK of them."""
+    """The oldest ready-to-start todo of each project that has none in progress, projects in
+    name order, at most PROJECTS_PER_TICK of them."""
     chosen: List[Tuple[str, TODOS.Item]] = []
     for name in sorted(projects):
         if name in busy:
             continue
-        approved = [i for i in projects[name] if i.state == 1]
-        if approved:
-            chosen.append((name, approved[0]))
+        ready = [i for i in projects[name] if i.state == 1]
+        if ready:
+            chosen.append((name, ready[0]))
         if len(chosen) == PROJECTS_PER_TICK:
             break
     return chosen
@@ -181,7 +184,7 @@ def default_branch(folder: Path) -> str:
 
 def prompt_for(project: str, item: TODOS.Item, branch: str) -> str:
     return (
-        f"You are the project agent for {project}. Work this approved todo, and only this one:\n\n"
+        f"You are the project agent for {project}. Work this todo, and only this one:\n\n"
         f"    {item.text}\n\n"
         "1. Read this project's CLAUDE.md and follow it.\n"
         f"2. Work in this worktree, on the branch {branch}. Keep the change to the todo.\n"
@@ -215,6 +218,63 @@ def commit_state(todos_repo: Path, path: Path, project: str, to: int) -> None:
     TODOS.commit_file(todos_repo, path, f"todos: {project} -> {TODOS.STATES[to]}")
 
 
+class StartRefused(Exception):
+    """Start now's or the tick's rules say no. Nothing was changed; the message says why."""
+
+
+def _agents(state_dir: Path) -> Dict[str, Dict[str, Any]]:
+    path = state_dir / "agents.json"
+    return live_agents(json.loads(path.read_text())) if path.exists() else {}
+
+
+def running_agents(state_dir: Path) -> int:
+    return len(_agents(state_dir))
+
+
+def start_ready(project: str, item_id: str, *, todos_dir: Path, todos_repo: Optional[Path],
+                state_dir: Path, claude_bin: str, project_dirs: Dict[str, str]
+                ) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Start the project agent on one ready-to-start item (1 -> 2): the one code path for the
+    tick and for Start now. The usage check is the caller's (it runs once per tick).
+
+    Under the todos lock, so a board write, an agent's add_todo or a second start can't
+    slip in between the checks and the move: refuses (StartRefused, nothing changed) when
+    MAX_RUNNING agents are running, the project already has an item in progress, or the item
+    isn't ready to start. Otherwise starts the agent, moves the item, records the agent and
+    commits. Raises RuntimeError/OSError when the agent can't start (nothing changed).
+    Returns the agent's entry and, when the commit failed, why."""
+    folder_raw = project_dirs.get(project)
+    folder = Path(os.path.expanduser(folder_raw)) if folder_raw else None
+    path = todos_dir / f"{project}.md"
+    with TODOS.locked(todos_dir):
+        agents = _agents(state_dir)
+        if len(agents) >= MAX_RUNNING:
+            raise StartRefused(f"{len(agents)} agents are already running (the limit is {MAX_RUNNING})")
+        text = path.read_text()
+        items = TODOS.parse(text)
+        if any(i.state == 2 for i in items):
+            raise StartRefused(f"{project} already has an item in progress")
+        item = next((i for i in items if i.id == item_id), None)
+        if item is None:
+            raise StartRefused("no such todo (it may have been edited); reload and try again")
+        if item.state != 1:
+            raise StartRefused(f"that todo is {TODOS.STATES[item.state]}, not ready to start")
+        if folder is None or not folder.is_dir():
+            raise StartRefused(f"{project} has no local folder configured (projectDirs)")
+        entry = start_agent(project, item, folder, state_dir, claude_bin)
+        agents[entry["branch"]] = entry
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (state_dir / "agents.json").write_text(json.dumps(agents))
+        TODOS.write_atomic(path, TODOS.set_state(text, item.id, 1, 2))
+        if todos_repo is None:
+            return entry, None
+        try:
+            commit_state(todos_repo, path, project, 2)
+        except TODOS.CommitError as e:
+            return entry, str(e)
+    return entry, None
+
+
 def close_merged(projects: Dict[str, Tuple[Path, List[TODOS.Item]]], repos: Dict[str, str],
                  todos_repo: Path) -> List[str]:
     """2 -> 3 for each in-progress todo whose todo-<id> PR has merged."""
@@ -232,8 +292,13 @@ def close_merged(projects: Dict[str, Tuple[Path, List[TODOS.Item]]], repos: Dict
                 print(f"FAILED {name}: cannot check PR for {branch}: {e}")
                 continue
             if merged:
-                path.write_text(TODOS.set_state(path.read_text(), it.id, 2, 3))
-                commit_state(todos_repo, path, name, 3)
+                try:
+                    with TODOS.locked(path.parent):
+                        TODOS.write_atomic(path, TODOS.set_state(path.read_text(), it.id, 2, 3))
+                        commit_state(todos_repo, path, name, 3)
+                except (TODOS.TodoError, TODOS.CommitError, OSError) as e:
+                    print(f"FAILED {name}: {branch} merged, but closing its todo failed: {e}")
+                    continue
                 done.append(f"{name}: {it.text} (PR merged)")
     return done
 
@@ -287,45 +352,35 @@ def main(argv: Optional[List[str]] = None,
     for line in close_merged(projects, repos, todos_repo):
         print(f"CLOSED {line}")
 
-    agents_file = state_dir / "agents.json"
-    agents = json.loads(agents_file.read_text()) if agents_file.exists() else {}
-    agents = live_agents(agents)
-    room = MAX_RUNNING - len(agents)
+    running = running_agents(state_dir)
+    room = MAX_RUNNING - running
     if room <= 0:
-        print(f"AT THE CAP: {len(agents)} agents running; nothing started")
-        agents_file.write_text(json.dumps(agents))
+        print(f"AT THE CAP: {running} agents running; nothing started")
         return 0
 
     busy = {name for name, (_, items) in projects.items() if any(i.state == 2 for i in items)}
     plain = {name: items for name, (_, items) in projects.items()}
     failures = 0
     for name, item in pick(plain, busy)[:room]:
-        path = projects[name][0]
-        folder = Path(os.path.expanduser(dirs.get(name, "")))
-        if not dirs.get(name) or not folder.is_dir():
-            print(f"FAILED {name}: no local folder configured (projectDirs)")
+        try:
+            entry, commit_error = start_ready(
+                name, item.id, todos_dir=todos_dir, todos_repo=todos_repo, state_dir=state_dir,
+                claude_bin=claude_bin, project_dirs=dirs)
+        except StartRefused as e:
+            print(f"FAILED {name}: not started: {e}")
             failures += 1
             continue
-        try:
-            entry = start_agent(name, item, folder, state_dir, claude_bin)
-        except (RuntimeError, OSError) as e:
+        except (RuntimeError, OSError, TODOS.TodoError) as e:
             print(f"FAILED {name}: could not start an agent: {e}")
             failures += 1
             continue
-        agents[entry["branch"]] = entry
-        try:
-            path.write_text(TODOS.set_state(path.read_text(), item.id, 1, 2))
-            commit_state(todos_repo, path, name, 2)
-        except (TODOS.TodoError, TODOS.CommitError, OSError) as e:
-            # The agent is running; the todo's state didn't get saved. Say so.
-            print(f"FAILED {name}: agent started (pid {entry['pid']}) but the todo state wasn't saved: {e}")
+        if commit_error:
+            # The agent is running and the file says in progress; the commit didn't land. Say so.
+            print(f"FAILED {name}: agent started (pid {entry['pid']}) but the todo change wasn't committed: {commit_error}")
             failures += 1
             continue
         print(f"STARTED {name}: {item.text} (branch {entry['branch']}, pid {entry['pid']})")
-
-    agents_file.write_text(json.dumps(agents))
     return 1 if failures else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

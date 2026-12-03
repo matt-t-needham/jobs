@@ -1,8 +1,9 @@
 "use strict";
 // jobs UI (DESIGN.md §8): follows /api/events (SSE) and draws every task as a
 // row in a list grouped by project. The selected task (#task=<id>) fills the
-// viewport: goal, now, what it is blocked on, and the last few turns. The
-// Projects view (#projects) reads todos and PRs from the broker. Every string from the server goes in
+// viewport: goal, now, what it is blocked on, and the last few turns. The Todos
+// view (#todos) lists every project's todos, and the Projects view (#projects) their
+// counts and PRs, both from the broker. Every string from the server goes in
 // through textContent: names, details, needs and turns are written by a model
 // and may carry hostile text.
 
@@ -252,17 +253,32 @@ function renderView() {
   view.append(back, viewport(t));
 }
 
-// ---------------------------------------------------------------- Projects
-// Each project's todos (its markdown file, four states: 0 unapproved, 1 approved,
-// 2 in progress, 3 done) and its pull requests, both from the broker (DESIGN.md §12).
-// The broker writes the todo files; this page only asks it to move one item at a time.
+// ---------------------------------------------------------------- Todos
+// Every project's todo file (bix-infra/todos/<project>.md) as one list, from the broker
+// (DESIGN.md §12). Four states, each with its own shape as well as a word: 0 not ready,
+// 1 ready to start, 2 in progress, 3 done. The broker writes the files; this page asks it
+// for one change at a time, naming what it saw, and shows the broker's reason when it
+// refuses (a stale view, the usage limits, a project already busy).
 
-const TODO_STATES = ["Unapproved", "Approved", "In progress", "Done"];
-const PROJECTS_EVERY = 20000;   // ms between refreshes while the page is open on projects
+const TODO_STATES = ["Not ready", "Ready to start", "In progress", "Done"];
+const STATE_FILTERS = [
+  { value: "pending", label: "Pending", keep: (s) => s < 3 },
+  { value: "0", label: "Not ready", keep: (s) => s === 0 },
+  { value: "1", label: "Ready to start", keep: (s) => s === 1 },
+  { value: "2", label: "In progress", keep: (s) => s === 2 },
+  { value: "3", label: "Done", keep: (s) => s === 3 },
+  { value: "all", label: "All states", keep: () => true },
+];
+const PROJECTS_EVERY = 20000;   // ms between refreshes while a todo or project view is open
 let projectsData = null;        // { projects: [{ name, items, error }] }
 let prsData = null;             // { repos: [{ project, repo, prs, error }] }
 let projectsErr = null;
 let projectsFetchedAt = 0;
+let projectsStamp = 0;          // bumps when the todo data changes, so views redraw only then
+const todoFilter = { project: "", author: "", state: "pending" };
+let todoMsg = null;             // the last refusal or failure, shown above the selected todo
+let formOpen = null;            // the hash whose edit/new form is open: refreshes leave it alone
+let todosKey = null;
 
 // One action on the broker, through the jobs server. A refusal throws with the
 // broker's message, which the page shows.
@@ -285,33 +301,294 @@ function inProjects() {
   return /^#projects$|^#project=/.test(location.hash);
 }
 
+function inTodos() {
+  return /^#todos$|^#todos-new$|^#todo=/.test(location.hash);
+}
+
 function selectedProject() {
   const m = /^#project=([A-Za-z0-9_.-]{1,64})$/.exec(location.hash);
   return m ? m[1] : null;
 }
 
+function selectedTodo() {
+  const m = /^#todo=([A-Za-z0-9_.-]{1,64})\/([0-9a-f]{10}(?:-[0-9]+)?)$/.exec(location.hash);
+  return m ? { project: m[1], id: m[2] } : null;
+}
+
+function todoHash(project, id) {
+  return "#todo=" + encodeURIComponent(project) + "/" + id;
+}
+
 async function refreshProjects() {
   projectsFetchedAt = Date.now();
   try {
+    const before = JSON.stringify(projectsData);
     projectsData = await api("todos", {});
-    prsData = await api("prs", {});
+    if (inProjects()) prsData = await api("prs", {});
+    if (JSON.stringify(projectsData) !== before) projectsStamp += 1;
     projectsErr = null;
   } catch (err) {
     projectsErr = err.message;
+    projectsStamp += 1;
   }
   render();
 }
 
-async function todoSet(project, todoId, expected, to, confirmText) {
-  if (confirmText && !window.confirm(confirmText)) return;
+// One write; on success the page reloads the lists, on refusal it shows the reason.
+async function todoWrite(action, body, after) {
   try {
-    await api("todo_set", { project, todoId, expected, to });
-    projectsErr = null;
+    const r = await api(action, body);
+    todoMsg = null;
+    formOpen = null;
+    if (after) after(r);
   } catch (err) {
-    projectsErr = err.message;  // e.g. "that todo is approved, not unapproved; reload"
+    todoMsg = err.message;
   }
+  projectsStamp += 1;
   refreshProjects();
 }
+
+function allTodos() {
+  const out = [];
+  for (const p of (projectsData && projectsData.projects) || []) {
+    for (const it of p.items) out.push(Object.assign({ project: p.name }, it));
+  }
+  return out;
+}
+
+function findTodo(sel) {
+  return sel && allTodos().find((t) => t.project === sel.project && t.id === sel.id);
+}
+
+function authorKind(a) {
+  return a.startsWith("agent:") ? "agents" : a;
+}
+
+function stateMark(s) {
+  const m = el("span", "tmark s" + s);
+  m.setAttribute("role", "img");
+  m.setAttribute("aria-label", TODO_STATES[s]);
+  m.title = TODO_STATES[s];
+  return m;
+}
+
+function select(label, value, options, onChange) {
+  const wrap = el("label", "filter");
+  wrap.append(el("span", "bix-label", label));
+  const s = el("select");
+  for (const [v, text] of options) {
+    const o = el("option", null, text);
+    o.value = v;
+    s.append(o);
+  }
+  s.value = value;
+  s.addEventListener("change", () => onChange(s.value));
+  wrap.append(s);
+  return wrap;
+}
+
+function filtered() {
+  const keep = (STATE_FILTERS.find((f) => f.value === todoFilter.state) || STATE_FILTERS[0]).keep;
+  return allTodos().filter((t) => keep(t.state)
+    && (!todoFilter.project || t.project === todoFilter.project)
+    && (!todoFilter.author || authorKind(t.author) === todoFilter.author));
+}
+
+function todoListRow(t) {
+  const li = el("li");
+  const a = el("a", "row");
+  a.href = todoHash(t.project, t.id);
+  const sel = selectedTodo();
+  if (sel && sel.project === t.project && sel.id === t.id) a.setAttribute("aria-current", "true");
+  const head = el("span", "head");
+  head.append(stateMark(t.state), el("span", "name", t.text));
+  a.append(head, joined([el("span", "mono", t.project), el("span", null, t.author), el("span", null, TODO_STATES[t.state])]));
+  li.append(a);
+  return li;
+}
+
+function renderTodoList() {
+  const root = document.getElementById("projects");
+  root.replaceChildren();
+  const projects = (projectsData && projectsData.projects) || [];
+  const rows = filtered();
+  const h = el("h2", "bix-label", "Todos");
+  h.append(el("span", "count mono", String(rows.length)));
+  root.append(h);
+  const filters = el("div", "filters");
+  filters.append(
+    select("Project", todoFilter.project, [["", "All projects"], ...projects.map((p) => [p.name, p.name])],
+      (v) => { todoFilter.project = v; render(); }),
+    select("Author", todoFilter.author, [["", "Anyone"], ["Matt", "Matt"], ["agents", "Agents"], ["ai.Bix", "ai.Bix"]],
+      (v) => { todoFilter.author = v; render(); }),
+    select("State", todoFilter.state, STATE_FILTERS.map((f) => [f.value, f.label]),
+      (v) => { todoFilter.state = v; render(); }),
+  );
+  root.append(filters);
+  const add = el("a", "btn quiet new-todo", "New todo");
+  add.href = "#todos-new";
+  root.append(add);
+  if (projectsErr) root.append(el("p", "notice", projectsErr));
+  for (const p of projects) {
+    if (p.error) root.append(el("p", "notice", p.name + ": " + p.error));
+  }
+  if (!projectsData && !projectsErr) root.append(muted("Loading…"));
+  const ul = el("ul", "rows");
+  rows.forEach((t) => ul.append(todoListRow(t)));
+  root.append(ul);
+  if (projectsData && !rows.length) root.append(muted("No todos match."));
+  document.getElementById("empty").hidden = true;
+}
+
+function field(label, name, value, required) {
+  const wrap = el("label", "field");
+  wrap.append(el("span", "bix-label", label));
+  const input = el("input");
+  input.type = "text";
+  input.name = name;
+  input.value = value || "";
+  input.required = !!required;
+  input.autocomplete = "off";
+  wrap.append(input);
+  return wrap;
+}
+
+function button(text, cls, onClick) {
+  const b = el("button", cls, text);
+  b.type = "button";
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function closeForm() {
+  formOpen = null;
+  todoMsg = null;
+  projectsStamp += 1;
+  render();
+}
+
+// The edit form for one todo, or the new-todo form when t is null.
+function todoForm(t) {
+  const form = el("form", "todo-form");
+  if (!t) {
+    const projects = ((projectsData && projectsData.projects) || []).map((p) => [p.name, p.name]);
+    form.append(select("Project", todoFilter.project || (projects[0] || [""])[0], projects, () => {}));
+    form.lastChild.querySelector("select").name = "project";
+  }
+  form.append(field("Todo", "text", t && t.text, true), field("Why", "why", t && t.why),
+    field("Notes", "notes", t && t.notes));
+  const actions = el("div", "actions");
+  const save = el("button", "btn", t ? "Save" : "Add");
+  save.type = "submit";
+  actions.append(save);
+  if (t) actions.append(button("Cancel", "btn quiet", closeForm));
+  form.append(actions);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = (n) => form.elements[n].value;
+    if (t) {
+      todoWrite("todo_edit", {
+        project: t.project, todoId: t.id, expected: t.state, expectedText: t.text,
+        text: v("text"), why: v("why"), notes: v("notes"),
+      }, (r) => { location.hash = todoHash(t.project, r.todoId); });
+    } else {
+      const project = v("project");
+      todoWrite("todo_add", { project, text: v("text"), why: v("why"), notes: v("notes") },
+        (r) => { location.hash = todoHash(project, r.todoId); });
+    }
+  });
+  return form;
+}
+
+// What Matt can do with a todo in each state.
+function todoActions(t) {
+  const set = (to, confirmText) => () => {
+    if (confirmText && !window.confirm(confirmText)) return;
+    todoWrite("todo_set", { project: t.project, todoId: t.id, expected: t.state, to });
+  };
+  const nodes = [];
+  if (t.state === 0) nodes.push(button("Mark ready", "btn", set(1)));
+  if (t.state === 1) {
+    nodes.push(button("Start now", "btn", () => {
+      if (!window.confirm("Start the " + t.project + " agent on this todo now?")) return;
+      todoWrite("todo_start", { project: t.project, todoId: t.id });
+    }));
+    nodes.push(button("Not ready", "btn quiet", set(0)));
+  }
+  if (t.state === 2) {
+    nodes.push(button("Release", "btn quiet", set(1,
+      "Release this todo back to ready to start? The agent working on it stops being its owner.")));
+  }
+  if (t.state !== 3) {
+    nodes.push(button("Edit", "btn quiet", () => {
+      formOpen = location.hash;
+      todoMsg = null;
+      renderTodoView(true);
+    }));
+  }
+  const row = el("div", "actions");
+  row.append(...nodes);
+  return row;
+}
+
+function renderTodoView(force) {
+  const view = document.getElementById("view");
+  const sel = selectedTodo();
+  const isNew = location.hash === "#todos-new";
+  document.body.dataset.view = sel || isNew ? "task" : "list";
+  if (!force && formOpen === location.hash && view.querySelector("form")) {
+    view.querySelector(".form-msg").textContent = todoMsg || "";  // keep what Matt is typing
+    return;
+  }
+  if (formOpen && formOpen !== location.hash) formOpen = null;
+  view.replaceChildren();
+  if (!sel && !isNew) {
+    view.append(el("p", "v-muted", "Pick a todo to see it, or add a new one."));
+    return;
+  }
+  const back = el("a", "back", "All todos");
+  back.href = "#todos";
+  view.append(back);
+  view.append(el("p", "notice form-msg", todoMsg || ""));
+  if (isNew) {
+    formOpen = location.hash;
+    const head = el("header", "v-head");
+    head.append(el("h2", "v-title", "New todo"));
+    head.append(joined([el("span", null, "Added as not ready, by Matt")]));
+    view.append(head, todoForm(null));
+    return;
+  }
+  const t = findTodo(sel);
+  if (!t) {
+    view.append(el("p", "v-muted", projectsData ? "That todo is gone; it may have been edited elsewhere." : "Loading…"));
+    return;
+  }
+  const head = el("header", "v-head");
+  head.append(el("h2", "v-title", t.text));
+  head.append(joined([el("span", "mono", t.project), el("span", null, t.author), t.section ? el("span", null, t.section) : null]));
+  view.append(head);
+  const status = el("p", "v-status");
+  status.append(stateMark(t.state), el("span", null, TODO_STATES[t.state]));
+  view.append(block("State", [status]));
+  if (formOpen === location.hash) {
+    view.append(block("Edit", [todoForm(t)]));
+    return;
+  }
+  view.append(block("Why", [t.why ? el("p", "v-text", t.why) : muted("Not given.")]));
+  if (t.notes) view.append(block("Notes", [el("p", "v-text", t.notes)]));
+  view.append(block("Actions", [todoActions(t)]));
+}
+
+function renderTodos() {
+  const key = location.hash + "|" + projectsStamp + "|" + JSON.stringify(todoFilter) + "|" + todoMsg;
+  if (key === todosKey) return;
+  todosKey = key;
+  renderTodoList();
+  renderTodoView(false);
+}
+
+// ---------------------------------------------------------------- Projects
+// Each project's todo counts and its pull requests. A todo opens in the Todos view.
 
 function projectCounts(p) {
   const counts = [0, 0, 0, 0];
@@ -337,8 +614,8 @@ function renderProjectList() {
     a.append(el("span", "head"));
     a.firstChild.append(el("span", "name", p.name));
     a.append(joined([
-      el("span", null, c[0] + " unapproved"),
-      el("span", null, c[1] + " approved"),
+      el("span", null, c[0] + " not ready"),
+      el("span", null, c[1] + " ready"),
       el("span", null, c[2] + " in progress"),
     ]));
     li.append(a);
@@ -376,21 +653,11 @@ function prNodes(repo) {
 }
 
 function todoRow(project, it) {
-  const li = el("li", "step " + (it.state === 3 ? "done" : "todo"));
-  li.append(el("span", "step-mark"), el("span", "step-text", it.text));
-  li.append(el("span", "step-state", TODO_STATES[it.state]));
-  if (it.state === 0) {
-    const b = el("button", "btn quiet", "Approve");
-    b.type = "button";
-    b.addEventListener("click", () => todoSet(project, it.id, 0, 1));
-    li.append(b);
-  } else if (it.state === 2) {
-    const b = el("button", "btn quiet", "Release");
-    b.type = "button";
-    b.addEventListener("click", () => todoSet(project, it.id, 2, 1,
-      "Release this todo back to approved? The agent working on it will stop being the owner."));
-    li.append(b);
-  }
+  const li = el("li", "step");
+  li.append(stateMark(it.state));
+  const a = el("a", "step-text todo-link", it.text);
+  a.href = todoHash(project, it.id);
+  li.append(a, el("span", "step-state", TODO_STATES[it.state]));
   return li;
 }
 
@@ -440,8 +707,15 @@ function renderProjectsView() {
 function render() {
   renderSite();
   renderNotices();
-  if (inProjects()) {
+  if (inTodos() || inProjects()) {
     if (Date.now() - projectsFetchedAt > PROJECTS_EVERY) refreshProjects();
+  }
+  if (!inTodos()) todosKey = null;
+  if (inTodos()) {
+    renderTodos();
+    return;
+  }
+  if (inProjects()) {
     renderProjectList();
     renderProjectsView();
     return;
@@ -472,7 +746,7 @@ events.onmessage = (e) => {
   render();
 };
 events.onerror = () => { connected = false; renderNotices(); };
-window.addEventListener("hashchange", render);
+window.addEventListener("hashchange", () => { todoMsg = null; render(); });
 
 setInterval(render, 30000);  // keep "N min ago" current
 render();
