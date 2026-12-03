@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# One-time host setup for the workbench broker (workbench plan, phase 3). Run as
-# root (`sudo bash install-broker.sh`); safe to rerun.
+# Host setup for the jobs broker (DESIGN.md §9a). Run as root
+# (`sudo bash install-broker.sh`); safe to rerun.
 #
-#   ~/jobs/broker/       the sockets (web and approval), audit.log, and the per-run
-#                        MCP configs (which hold approval tickets). Owner-only.
+#   ~/jobs/broker/       broker.sock and audit.log. Owner-only.
 #   /etc/systemd/system/jobs-broker.service
 #
 # The unit is enabled and started only when config/broker.json has an `aud`. The
-# workbench is part of jobs.bix.computer, so that aud is the jobs Access app's.
+# broker is part of jobs.bix.computer, so that aud is the jobs Access app's.
 set -euo pipefail
 
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
@@ -15,6 +14,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 U=matt
 
 install -d -o $U -g $U -m 700 /home/$U/jobs /home/$U/jobs/broker
+# Left over from the Open view (removed 2026-12-03): its approval socket and the
+# per-session MCP configs that held approval tickets.
+rm -f /home/$U/jobs/broker/approval.sock
+rm -rf /home/$U/jobs/broker/run
 install -m 644 -o root -g root "$HERE/systemd/jobs-broker.service" /etc/systemd/system/jobs-broker.service
 systemctl daemon-reload
 
