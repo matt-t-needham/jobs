@@ -79,6 +79,12 @@ CARD_STEPS_MAX = 20
 BLOCKED_ON = ("you", "limit", "ci", "deploy", "task", "other")
 TRANSCRIPT_FIRST_READ = 256 * 1024     # bytes read from the end on first sight
 TRANSCRIPT_MAX_READ = 4 * 1024 * 1024  # more new bytes than this: skip to the end
+# An ended task stays listed until its last activity is this old. Also how far back the
+# transcript history goes. A merged PR doesn't remove a task: the card is the record.
+RETENTION_MS = 14 * 24 * 3_600_000
+# Transcripts started by a person at a terminal. `sdk-cli` is `claude -p` (the broker,
+# the tick, summaries): those are never listed from history.
+HISTORY_ENTRYPOINT = "cli"
 
 
 class ConfigError(Exception):
@@ -104,9 +110,7 @@ class Config:
     spool_dir: Optional[Path]
     projects: List[ProjectRule]
     stalled_minutes: float = 10
-    done_hide_minutes: float = 60
     dead_hide_minutes: float = 60
-    job_max_age_hours: float = 168
     poll_seconds: float = 2
     heartbeat_seconds: float = 30
     context_dir: Optional[Path] = None  # per-session turn slices for the workbench viewport
@@ -163,9 +167,7 @@ def load_config(path: Path) -> Config:
         spool_dir=Path(_expand(spool)) if spool else None,
         projects=rules,
         stalled_minutes=_num(raw, "stalledMinutes", 10),
-        done_hide_minutes=_num(raw, "doneHideMinutes", 60),
         dead_hide_minutes=_num(raw, "deadHideMinutes", 60),
-        job_max_age_hours=_num(raw, "jobMaxAgeHours", 168),
         poll_seconds=_num(raw, "pollSeconds", 2),
         heartbeat_seconds=_num(raw, "heartbeatSeconds", 30),
         context_dir=Path(_expand(raw["contextDir"])) if raw.get("contextDir") else None,
@@ -472,6 +474,79 @@ class Transcripts:
             info.branch = branch
 
 
+class History:
+    """Transcripts of sessions that may have ended: `projects/*/<sessionId>.jsonl` (top
+    level only, not subagent dirs) changed within RETENTION_MS and started at a terminal.
+    The entrypoint and cwd come from the head of the file, read once per path."""
+
+    def __init__(self, projects_dir: Path) -> None:
+        self.projects_dir = projects_dir
+        # path -> (inode, mtime_ns, size, entrypoint, cwd)
+        self._heads: Dict[str, Tuple[int, int, int, Optional[str], Optional[str]]] = {}
+
+    @staticmethod
+    def _head(path: Path) -> Tuple[Optional[str], Optional[str]]:
+        with path.open("rb") as f:
+            head = f.read(HEAD_READ)
+        entrypoint = cwd = None
+        for line in head.split(b"\n")[:-1]:  # the last piece may be cut mid-line
+            rec = _record(line)
+            if rec is None:
+                continue
+            if entrypoint is None and isinstance(rec.get("entrypoint"), str):
+                entrypoint = rec["entrypoint"]
+            if cwd is None and isinstance(rec.get("cwd"), str):
+                cwd = rec["cwd"]
+            if entrypoint and cwd:
+                break
+        return entrypoint, cwd
+
+    def recent(self, now: int, warnings: List[str]) -> Dict[str, str]:
+        """sessionId -> cwd for each terminal session's transcript changed within RETENTION_MS."""
+        out: Dict[str, str] = {}
+        seen = set()
+        try:
+            dirs = [e.path for e in os.scandir(self.projects_dir) if e.is_dir()]
+        except FileNotFoundError:
+            return out
+        except OSError as e:
+            warnings.append(f"cannot list transcripts: {e.strerror}")
+            return out
+        for d in dirs:
+            try:
+                files = [e for e in os.scandir(d) if e.name.endswith(".jsonl") and e.is_file()]
+            except OSError as e:
+                warnings.append(f"cannot list transcripts: {e.strerror}")
+                continue
+            for e in files:
+                try:
+                    st = e.stat()
+                except FileNotFoundError:
+                    continue
+                if now - st.st_mtime_ns // 1_000_000 > RETENTION_MS:
+                    continue
+                seen.add(e.path)
+                hit = self._heads.get(e.path)
+                # A transcript's head doesn't change once written: re-read only while it lacks one.
+                if hit and hit[0] == st.st_ino and (
+                        hit[3] is not None or (hit[1], hit[2]) == (st.st_mtime_ns, st.st_size)):
+                    entrypoint, cwd = hit[3], hit[4]
+                else:
+                    try:
+                        entrypoint, cwd = self._head(Path(e.path))
+                    except FileNotFoundError:
+                        continue
+                    except OSError as err:
+                        warnings.append(f"cannot read a transcript: {err.strerror}")
+                        continue
+                    self._heads[e.path] = (st.st_ino, st.st_mtime_ns, st.st_size, entrypoint, cwd)
+                if entrypoint == HISTORY_ENTRYPOINT and cwd:
+                    out[e.name[:-len(".jsonl")]] = cwd
+        for k in [k for k in self._heads if k not in seen]:
+            del self._heads[k]
+        return out
+
+
 # ---------------------------------------------------------------- hooks
 
 @dataclass
@@ -546,6 +621,8 @@ class _Draft:
     session_status: Optional[str] = None
     session_status_at: Optional[int] = None
     session_updated_at: Optional[int] = None
+    job_id: Optional[str] = None       # the session file's jobId, else its parkedJobId
+    ended: bool = False                # from history: no session file, the process has exited
     job: Optional[Dict[str, Any]] = None
     job_updated_at: Optional[int] = None
     warnings: List[str] = field(default_factory=list)
@@ -558,6 +635,7 @@ class Collector:
         self.jobs_dir = cfg.claude_dir / "jobs"
         self.files = JsonFiles()
         self.transcripts = Transcripts(cfg.claude_dir / "projects")
+        self.history = History(cfg.claude_dir / "projects")
         self.hooks = HookSpool(cfg.spool_dir)
         self.pid_domain = own_pid_domain()
         self.versions: set = set()
@@ -603,6 +681,7 @@ class Collector:
             if status not in SESSION_WORKING | SESSION_IDLE | SESSION_NEEDS:
                 warnings.append(f"unknown session status {status[:20]!r} (Claude Code {version or 'unknown'})")
             ps = d.get("procStart")
+            job_id = next((v for v in (d.get("jobId"), d.get("parkedJobId")) if isinstance(v, str) and v), None)
             draft = _Draft(
                 id=sid, cwd=cwd, kind=kind, name=d.get("name"),
                 started_at=int_ms(d.get("startedAt")), pid=pid,
@@ -610,6 +689,7 @@ class Collector:
                 session_status=status,
                 session_status_at=int_ms(d.get("statusUpdatedAt")),
                 session_updated_at=int_ms(d.get("updatedAt")) or int_ms(d.get("statusUpdatedAt")),
+                job_id=job_id,
             )
             prev = out.get(sid)
             # A resumed session can leave an older file behind under a dead pid.
@@ -646,7 +726,7 @@ class Collector:
             tokens = d.get("tokens")
             # Copy by name only: never the whole record.
             out.append({
-                "sessionId": sid, "cwd": cwd, "state": state,
+                "id": jid, "sessionId": sid, "cwd": cwd, "state": state,
                 "name": d.get("name"), "detail": d.get("detail"), "needs": d.get("needs"),
                 "tokens": tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else None,
                 "createdAt": iso_ms(d.get("createdAt")),
@@ -661,13 +741,15 @@ class Collector:
         """(status, needs). The UI reads only these, never the raw fields."""
         if t.alive is False:
             return "dead", None
+        if t.ended and t.job is None:
+            return "done", None
         status, needs = None, None
         if t.job is not None:
             state = t.job["state"]
             if state == "blocked":
                 status, needs = "needs-you", text(t.job.get("needs"), "needs")
-            elif state == "done":
-                status = "done"
+            elif state == "done" and not t.alive:
+                status = "done"  # a live process says what it's doing through its session
             elif state == "working":
                 status = "working"
         if status is None:
@@ -757,17 +839,26 @@ class Collector:
         seen: set = set()
         warnings.extend(self.hooks.drain())
         drafts = self._sessions(warnings, seen)
-        max_job_age = self.cfg.job_max_age_hours * 3_600_000
+        # A resumed session has a new session id but keeps its jobId. A live one wins.
+        by_job: Dict[str, _Draft] = {}
+        for t in sorted(drafts.values(), key=lambda d: bool(d.alive)):
+            if t.job_id:
+                by_job[t.job_id] = t
+        claimed = set(drafts)  # session ids that history must not add again
         for job in self._jobs(warnings, seen):
-            t = drafts.get(job["sessionId"])
+            claimed.add(job["sessionId"])
+            t = by_job.get(job["id"]) or drafts.get(job["sessionId"])
             if t is None:
-                if job["updatedAt"] is None or now - job["updatedAt"] > max_job_age:
+                if job["updatedAt"] is None or now - job["updatedAt"] > RETENTION_MS:
                     continue
                 t = drafts[job["sessionId"]] = _Draft(
                     id=job["sessionId"], cwd=job["cwd"], kind="bg", started_at=job["createdAt"])
             prev_at = t.job_updated_at or 0
             if t.job is None or (job["updatedAt"] or 0) >= prev_at:
                 t.job, t.job_updated_at = job, job["updatedAt"]
+        for sid, cwd in self.history.recent(now, warnings).items():
+            if sid not in claimed:
+                drafts[sid] = _Draft(id=sid, cwd=cwd, kind="interactive", ended=True)
         if self.cfg.cards_dir is not None:
             # Keep the cached card of every live session (cards are read after this).
             seen.update(str(self.cfg.cards_dir / f"{t.id}.json") for t in drafts.values())
@@ -797,9 +888,9 @@ class Collector:
                     and status in ("working", "idle", "stalled"):
                 status, needs = "needs-you", card["blocked"]["why"]
             age = now - (last_activity or t.session_updated_at or now)
-            if status == "done" and age > self.cfg.done_hide_minutes * 60_000:
-                continue
             if status == "dead" and age > self.cfg.dead_hide_minutes * 60_000:
+                status = "done"  # a crash is news for a while; after that it's one more ended task
+            if t.alive is not True and age > RETENTION_MS:
                 continue
             job = t.job or {}
             if self.cfg.context_dir is not None and tail.turns and self._context_stale(t.id, tail.mtime_ms):

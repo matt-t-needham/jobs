@@ -165,3 +165,27 @@ def test_a_tick_that_cannot_read_the_usage_starts_nothing(world, capsys):
     assert TICK.main(["--config", str(world["cfg"])], usage=broken, now=NIGHT) == 1
     assert "FAILED: cannot read the usage" in capsys.readouterr().out
     assert git(world["todos_repo"], "rev-parse", "HEAD") == before
+
+
+def test_no_usage_call_until_the_cached_reset_has_passed(world):
+    """Cron runs 42 times a night and each usage check is a `claude -p` run: one per window."""
+    calls = []
+
+    def counted():
+        calls.append(1)
+        return TICK.Usage(session=90, week=10, session_resets=None)  # no window running; starts nothing
+
+    def tick_at(hour, minute):
+        day = 19 if hour >= 12 else 20
+        now = datetime(2026, 11, day, hour, minute, tzinfo=TICK.LOCAL_TZ)
+        assert TICK.main(["--config", str(world["cfg"])], usage=counted, now=now) == 0
+
+    world["state"].mkdir(mode=0o700, parents=True, exist_ok=True)
+    reset = datetime(2026, 11, 20, 1, 0, tzinfo=TICK.LOCAL_TZ)
+    (world["state"] / "tick.json").write_text(json.dumps({"resets": int(reset.timestamp())}))
+    tick_at(0, 59)
+    assert calls == []
+    tick_at(1, 0)     # the reset has passed: one check, which handles the new window
+    tick_at(1, 10)
+    tick_at(5, 50)
+    assert calls == [1]

@@ -23,10 +23,11 @@ bix-specific goes in code: it lives in `config/bix.json`, compose and the unit.
 
 | File | Does |
 |------|------|
-| `collector.py` | Stdlib only, Python 3.9 syntax, one file (`python3 -I` can't import siblings). Reads `sessions/`, `jobs/*/state.json`, transcript tails (`gitBranch`, `cost-state`, the viewport's goal/now/turns) and the hook spool; maps cwd → project; derives the status; writes `state.json` atomically and the per-task context slices (`contextDir`). Copies fields by name into `TASK_KEYS`, never whole records. Redaction for viewport text is `redact()` |
+| `collector.py` | Stdlib only, Python 3.9 syntax, one file (`python3 -I` can't import siblings). Reads `sessions/`, `jobs/*/state.json`, the last 14 days of `cli` transcripts (ended sessions), transcript tails (`gitBranch`, `cost-state`, the viewport's goal/now/turns) and the hook spool; maps cwd → project; derives the status; writes `state.json` atomically and the per-task context slices (`contextDir`). Copies fields by name into `TASK_KEYS`, never whole records. Redaction for viewport text is `redact()` |
 | `status_mcp.py` | The `report_status` MCP tool (stdio, user-level `jobs-status`). Writes `cards/<sessionId>.json`; the session is the server's parent pid. Stdlib only, `python3 -I`. Re-register after moving the checkout: `claude mcp add --scope user jobs-status -- python3 -I <path>/status_mcp.py` |
 | `broker/broker.py` | Workbench broker (host, matt, `jobs-broker.service`): drives `claude -p` stream-json sessions for the Open view. Two unix sockets (`broker.sock` for the web, `approval.sock` for approvals, never mixed; only the web one is mounted into a container). Access JWT checked on every web action. Design: DESIGN.md §9a. Config `config/broker.json` (empty `aud` = refuses to start) |
 | `broker/approval.py` | The `approve` permission-prompt MCP tool for broker sessions. Asks the broker's approval socket and blocks; any failure is a deny |
+| `broker/tick.py` | Nightly project tick (cron, every 10 min 22:00–04:50): once per usage window, starts agents on approved todos. Caches the window's reset in `~/jobs/broker/tick.json` and skips the `claude -p /usage` check until it passes. DESIGN.md §12 |
 | `broker/probe.py` | Checks a running broker's front door: socket modes, refusals, no TCP listener. Run after `install-broker.sh` |
 | `hook.py` | Claude Code hook → one JSON file per event in the spool. Keeps event, session id, time, and for Notification its type and message only. Exit 1 on failure (non-blocking) |
 | `web.py` | FastAPI: `/` + `/static/app.{js,css}`, `/api/state`, `/api/tasks/<id>/context` (a listed task's turn slice), `/api/events` (SSE, full view on change, keepalive 15 s), `/healthz` (503 when the snapshot is older than `STALE_SECONDS`). Follows the snapshot file (`JOBS_SNAPSHOT`) or runs the collector in a thread (`JOBS_CONFIG`). Context slices come from `JOBS_CONTEXT` |
@@ -45,8 +46,14 @@ bix-specific goes in code: it lives in `config/bix.json`, compose and the unit.
   sandbox: log file names and versions, never task names or `needs` text. The
   snapshot (`~/jobs/snapshot`, outside the apps tree) is the only place they are.
 - **Old job files never go away.** `jobs/<id>/state.json` from months ago
-  still says `working`/`blocked`, so a job without a live session is shown only
-  while its `updatedAt` is within `jobMaxAgeHours` (7 days).
+  still says `working`/`blocked`. One retention rule covers them and everything
+  else: a task with no live process is listed until its last activity is 14 days
+  old (`RETENTION_MS`). A merged PR doesn't remove it.
+- **History is `cli` transcripts only.** `sdk-cli` transcripts are `claude -p`
+  runs (broker, tick, `/usage`), hundreds a fortnight; the entrypoint filter keeps
+  them off the board.
+- **Jobs join sessions by `jobId`.** A resumed session has a new `sessionId`;
+  its session file's `jobId` (or `parkedJobId`) still names the job.
 - **Session `status` lags.** On 2.1.327 a session can say `idle` mid-turn, so
   an `idle` session whose transcript was written >10 s after its status change
   counts as working. Hooks give a better signal once installed.
