@@ -224,19 +224,19 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
 }
 .steps .tmark { margin-top: 0.25rem; }
 
-.tmark { position: relative; flex: none; display: inline-block; width: 12px; height: 12px; }
-.tmark.s0 { border: 1.5px dashed var(--bix-text-muted, #7f849c); border-radius: 50%; }
+.tmark, .imark { position: relative; flex: none; display: inline-block; width: 12px; height: 12px; }
+.tmark.s0, .imark.queued { border: 1.5px dashed var(--bix-text-muted, #7f849c); border-radius: 50%; }
 .tmark.s1::after {
   content: ""; position: absolute; left: 2px; top: 1px;
   border-style: solid; border-width: 5px 0 5px 9px;
   border-color: transparent transparent transparent var(--bix-accent, #fab387);
 }
-.tmark.s2 { border: 1.5px solid var(--bix-text, #cdd6f4); border-radius: 50%; }
-.tmark.s2::after {
+.tmark.s2, .imark.delivered { border: 1.5px solid var(--bix-text, #cdd6f4); border-radius: 50%; }
+.tmark.s2::after, .imark.delivered::after {
   content: ""; position: absolute; left: 1px; top: 1px; width: 3.5px; height: 7px;
   background: var(--bix-text, #cdd6f4); border-radius: 4px 0 0 4px;
 }
-.tmark.s3::after {
+.tmark.s3::after, .imark.acknowledged::after {
   content: ""; position: absolute; left: 3px; top: 0; width: 4px; height: 8px;
   border: solid var(--bix-text-faint, #6c7086); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
@@ -318,3 +318,19 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
   color: var(--bix-text-soft, #bac2de);
 }
 .gmark.todo { border: 1.5px dashed var(--bix-text-muted, #7f849c); border-radius: 50%; }
+
+/* Redirects: the box, then Matt's messages newest first, each with its state's shape
+   (queued dashed ring, delivered half-filled ring, acknowledged tick) and its word. */
+.redirect { display: flex; flex-direction: column; gap: 0.5rem; }
+.redirect-input {
+  width: 100%; min-height: 5.5rem; padding: 0.5rem 0.6rem; resize: vertical;
+  font: inherit; font-size: 16px;  /* 16px so iOS doesn't zoom */
+  color: var(--bix-text, #cdd6f4); background: var(--bix-bg-sunken, #181825);
+  border: 1px solid var(--bix-border-strong, #45475a); border-radius: 8px;
+}
+.redirect-input:focus-visible { outline: 2px solid var(--bix-accent, #fab387); outline-offset: 2px; }
+.msgs { list-style: none; margin: 0; padding: 0; }
+.msg { padding: 0.5rem 0; }
+.msg + .msg { border-top: 1px solid var(--bix-border, #313244); }
+.msg .v-status { flex-wrap: wrap; font-size: 0.85rem; }
+.msg .v-status .meta { margin: 0; }

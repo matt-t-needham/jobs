@@ -6,7 +6,9 @@ session it acts for is the one whose pid is this process's parent
 (sessions/<pid>.json), so the tools take no session id.
 
 - report_status: the card lands in cards/<sessionId>.json, which the collector merges
-  into the task (DESIGN.md §3).
+  into the task (DESIGN.md §3). Its `ack: [messageId]` marks redirects from Matt that
+  hook.py delivered as acknowledged, in ~/jobs/inbox/<sessionId>.jsonl (DESIGN.md §9d);
+  an ack alone leaves the card untouched.
 - add_todo: appends a not-ready item (state 0) to ## Pending of
   <todosDir>/<project>.md, By `agent:<project>/<session name>`, under the todos lock, and
   commits it as the broker does (DESIGN.md §12). todosDir and todosRepo come from
@@ -28,11 +30,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I leaves the script dir out
 from broker import todos as TODOS  # noqa: E402
+import inbox as INBOX  # noqa: E402
 
 PROTOCOL = "2024-11-05"
 BLOCKED_ON = ("you", "limit", "ci", "deploy", "task", "other")
 MAX_STEPS = 20
 MAX_TEXT = 300
+MAX_ACKS = 20
+CARD_FIELDS = ("goal", "steps", "now", "blocked")
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 TOOL = {
@@ -42,7 +47,8 @@ TOOL = {
         "and the plan as steps, again at each step (update done), and whenever you get blocked. "
         "blocked is null when you're not blocked, otherwise {on, why}: on is 'you' when you're "
         "waiting for the person, 'limit' for a usage or rate limit, 'ci', 'deploy', 'task' "
-        "(another task) or 'other'."
+        "(another task) or 'other'. When a message from Matt via the jobs board reaches you, "
+        "acknowledge it with ack: [its id]."
     ),
     "inputSchema": {
         "type": "object",
@@ -70,6 +76,13 @@ TOOL = {
                         "required": ["on"],
                     },
                 ],
+            },
+            "ack": {
+                "type": "array",
+                "maxItems": MAX_ACKS,
+                "items": {"type": "string"},
+                "description": "Ids of messages from Matt via the jobs board that you have read and "
+                               "are acting on. Can be sent alone, without the other fields.",
             },
         },
     },
@@ -197,7 +210,8 @@ class Context:
     def __init__(self, sessions_dir: Path, cards_dir: Path, ppid: int,
                  clock: Callable[[], int] = lambda: int(time.time() * 1000),
                  todos_dir: Optional[Path] = None, todos_repo: Optional[Path] = None,
-                 apps_root: Optional[Path] = None) -> None:
+                 apps_root: Optional[Path] = None, inbox_dir: Optional[Path] = None) -> None:
+        self.inbox_dir = inbox_dir if inbox_dir is not None else INBOX.default_dir()
         self.sessions_dir = sessions_dir
         self.cards_dir = cards_dir
         self.ppid = ppid
@@ -246,10 +260,35 @@ def call_tool(params: Dict[str, Any], ctx: Context) -> Dict[str, Any]:
         return add_todo(params.get("arguments") or {}, ctx)
     if name != TOOL["name"]:
         raise CardError(f"unknown tool {name!r}")
-    card = validate(params.get("arguments") or {})
+    args = params.get("arguments") or {}
+    card = validate(args)
+    ids = _ack_ids(args.get("ack"))
     sid = session_for_parent(ctx.sessions_dir, ctx.ppid)
-    write_card(ctx.cards_dir, sid, card, ctx.clock())
-    return _text_result("Status recorded.")
+    said = []
+    # An ack alone leaves the card as it was; any card field replaces it, as before.
+    if ids is None or any(k in args for k in CARD_FIELDS):
+        write_card(ctx.cards_dir, sid, card, ctx.clock())
+        said.append("Status recorded.")
+    if ids:
+        try:
+            done, unknown = INBOX.ack(ctx.inbox_dir, sid, ids, ctx.clock())
+        except ValueError as e:   # a session id the inbox can't name (not a UUID)
+            raise CardError(f"cannot acknowledge: {e}")
+        if done:
+            said.append(f"Acknowledged {len(done)} message(s).")
+        if unknown:
+            said.append("Not acknowledged, no such message for this session: " + ", ".join(unknown) + ".")
+    return _text_result(" ".join(said) or "Nothing to record.")
+
+
+def _ack_ids(v: Any) -> Optional[List[str]]:
+    if v is None:
+        return None
+    if not isinstance(v, list) or not all(isinstance(i, str) for i in v):
+        raise CardError("ack must be a list of message ids")
+    if len(v) > MAX_ACKS:
+        raise CardError(f"at most {MAX_ACKS} ids in ack")
+    return [i[:64] for i in v]
 
 
 def handle(msg: Dict[str, Any], ctx: Context) -> Optional[Dict[str, Any]]:

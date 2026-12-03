@@ -173,7 +173,8 @@ calling the collector over HTTP. That keeps one mechanism on every machine, work
 collector is down (it catches up on start), and means the collector never listens on a
 port. The collector deletes each file as it reads it. A hook event counts only when it is
 newer than the session file's own status change. `PostToolUse` clears a permission prompt
-once it is approved. `idle_prompt` and `auth_success` notifications don't count as
+once it is approved. On `PostToolUse` and `Stop` the same hook also delivers Matt's queued
+redirects (§9d). `idle_prompt` and `auth_success` notifications don't count as
 needs-you. The `notification_type` names are from the hooks documentation and haven't yet
 been seen on this machine.
 
@@ -429,8 +430,8 @@ has the commands and gotchas.
 The broker is `broker/broker.py`, a host daemon running as matt (`jobs-broker.service`).
 It is Jobs' only path for writing to the host: the jobs container never writes into the
 apps tree. Today it serves `todos`, `todo_set`, `todo_add`, `todo_edit`, `todo_start`
-(Start now) and `prs` (§12). Later pieces add redirects and fresh-eyes reviews here, under
-the same rules. Summaries (§9b) are broker-owned too: `broker/summarize.py`, run by cron as
+(Start now) and `prs` (§12), and `redirect` and `inbox` (§9d). Fresh-eyes reviews come
+next, under the same rules. Summaries (§9b) are broker-owned too: `broker/summarize.py`, run by cron as
 matt, outside the socket.
 
 Jobs is not a place to chat with sessions. The Open view (in-browser chat, transcript
@@ -572,6 +573,58 @@ so he can work through one kind of ask in a sitting.
   PRs, and refreshed at once after any `todo_*` write through the page.
 - **Tab title.** `(<n>) Jobs · bix.computer`, where n counts the blocked tasks in the
   queue (not the todos, which would swamp it). No prefix at zero.
+
+## 9d. Async redirects (built 2026-12-03)
+
+Matt redirects a session from its card without chatting with it: he writes a message, and
+the session reads it at its next tool call or stop. Never dropped silently.
+
+```
+ page ──redirect──▶ broker ──append──▶ ~/jobs/inbox/<sessionId>.jsonl ◀──append── status_mcp (ack)
+                                               ▲ flock
+                     hook.py (PostToolUse / Stop of that session) ──read, output, append delivered
+```
+
+- **Inbox format.** One append-only JSON-lines file per session, `~/jobs/inbox/<sessionId>.jsonl`
+  (dir 0700, files 0600, matt's; never mounted into a container). Records:
+  `{"kind":"message","id":<uuid4>,"at":ms,"text":...}` (broker `redirect`, text ≤ 2000
+  characters, several lines allowed), `{"kind":"delivered","id","at","via":"PostToolUse|Stop"}`
+  (hook.py), `{"kind":"acked","id","at"}` (status_mcp). `inbox.py` holds the format, the
+  fold and the lock; every append and every read-then-append holds an exclusive `flock` on
+  the file.
+- **States**, folded from the records: **queued** (no delivered record), **delivered**,
+  **acknowledged** (an acked record; it wins even without a delivered one).
+- **Delivery.** `hook.py` already runs on every `PostToolUse` and `Stop`. Under the lock it
+  reads the session's inbox (none: it returns at once) and, for queued messages, writes
+  `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":...}}` or, on
+  Stop, `{"decision":"block","reason":...}`. The text wraps each message as from Matt via
+  the jobs board, with its id, and asks the session to act on it and acknowledge it with
+  `report_status` `ack: [<id>]`. Stdout is written and flushed first; only then are the
+  delivered records appended, in one write. Any failure exits 1 (non-blocking, never 2), and
+  Claude Code reads hook JSON only on exit 0, so a failed run delivered nothing and the
+  message stays queued. A Stop with nothing queued never blocks, so `stop_hook_active`
+  can't loop. Hooks fired inside a subagent (`agent_id` set) deliver nothing: the message
+  is for the main thread. The inbox directory is the spool's sibling (`--inbox` overrides),
+  so the registered hook command didn't change. No message text in stderr or any log.
+- **Acknowledgement.** `report_status` takes `ack: [messageId]` (alone or with the card
+  fields; an ack alone leaves the card as it was). Ids not in the calling session's inbox
+  are ignored and named in the result. Sessions started before this landed run the old
+  MCP server, which doesn't know `ack`.
+- **Idle rule** (Matt, 2026-12-03): nothing wakes a session. An idle, ended, dead or
+  needs-you session runs no hooks, so its queued message waits for the next turn, and the
+  card says "waits for the session's next turn".
+- **Broker.** `redirect` (sessionId, text) appends the message; `inbox` (sessionIds, at
+  most 300) returns each session's messages with state and times, text included: it goes
+  back only to the authenticated page that wrote it. Sessions without an inbox are left
+  out. The audit line names the session, never the text. The web asks `inbox` itself for
+  the sessions in the snapshot (it isn't in `BROKER_ACTIONS`), caches it 3 s, and asks
+  again at once after a redirect; a failed ask keeps the last answer on show with
+  `inboxError`.
+- **Card.** A Redirect block under Now/Blocked: a textarea (16 px) and a Send button
+  (44 px), then the messages newest first, each with its shape and word (queued dashed
+  ring, delivered half-filled ring, acknowledged tick) and when. A failed send shows the
+  broker's error and keeps the text in the box. The box is kept per session across pushes,
+  and while it has focus a push updates only the messages, so a draft survives.
 
 ## 10. Build order
 

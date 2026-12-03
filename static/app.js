@@ -405,6 +405,8 @@ function viewport(t) {
     v.append(block("Blocked", nodes));
   }
 
+  v.append(redirectBox(t).section);
+
   v.append(block("Summary", summaryNodes(t.summary, t.contextHash
     ? "No summary yet. Summaries are written every 10 minutes."
     : "Nothing in the transcript to summarise yet.")));
@@ -420,16 +422,115 @@ function viewport(t) {
   return v;
 }
 
+// ---------------------------------------------------------------- Redirects
+// Matt's messages to a session (DESIGN.md §9d). The broker queues each one; the session's
+// own hooks hand it over on its next tool call or stop (delivered), and the session
+// acknowledges it through report_status (acknowledged). Nothing wakes an idle session, so
+// a queued message on one that isn't working says it waits for the next turn. Each state
+// has its own shape as well as its word. The box is kept per session across pushes, so a
+// draft survives the card redrawing, and a failed send keeps the text.
+
+const MSG_STATES = { queued: "Queued", delivered: "Delivered", acknowledged: "Acknowledged" };
+const REDIRECT_MAX = 2000;
+const redirects = new Map();   // session id -> { section, input, send, msg, list, sending }
+
+function msgMark(s) {
+  const m = el("span", "imark " + s);
+  m.setAttribute("role", "img");
+  m.setAttribute("aria-label", MSG_STATES[s] || s);
+  m.title = MSG_STATES[s] || s;
+  return m;
+}
+
+function messageRow(m, waiting) {
+  const li = el("li", "msg");
+  const head = el("p", "v-status");
+  head.append(msgMark(m.state), el("span", null, MSG_STATES[m.state] || m.state));
+  const when = m.state === "acknowledged" ? m.ackedAt : m.state === "delivered" ? m.deliveredAt : m.at;
+  const parts = [ago(when)];
+  if (m.state === "queued" && waiting) parts.push(el("span", null, "waits for the session's next turn"));
+  if (m.state === "delivered" && m.via) parts.push(el("span", null, m.via === "Stop" ? "as it stopped" : "after a tool call"));
+  head.append(joined(parts));
+  li.append(head, el("p", "turn-text", m.text));
+  return li;
+}
+
+function fillRedirect(box, t) {
+  const inbox = t.inbox;
+  const nodes = [];
+  if (state && state.inboxError) nodes.push(el("p", "notice", "Message states may be out of date: " + state.inboxError));
+  if (inbox && inbox.error) nodes.push(el("p", "notice", inbox.error));
+  const msgs = (inbox && inbox.messages) || [];
+  // Hooks run only while the session works. Idle, ended, dead, and needs-you (it waits on
+  // Matt: a prompt to answer or a question) all mean the message waits for a turn.
+  const waiting = !["working", "stalled"].includes(t.status);
+  if (msgs.length) {
+    const ul = el("ul", "msgs");
+    msgs.slice().reverse().forEach((m) => ul.append(messageRow(m, waiting)));
+    nodes.push(ul);
+  }
+  box.list.replaceChildren(...nodes);
+}
+
+async function sendRedirect(box, sid) {
+  const text = box.input.value;
+  if (!text.trim() || box.sending) return;
+  box.sending = true;
+  box.send.disabled = true;
+  box.msg.textContent = "";
+  try {
+    await api("redirect", { sessionId: sid, text });
+    box.input.value = "";   // only once the broker has queued it
+  } catch (err) {
+    box.msg.textContent = "Not sent: " + err.message;
+  } finally {
+    box.sending = false;
+    box.send.disabled = false;
+  }
+}
+
+function redirectBox(t) {
+  let box = redirects.get(t.id);
+  if (!box) {
+    const section = el("section", "v-block redirect");
+    const label = el("label", "field");
+    label.append(el("span", "bix-label", "Redirect"));
+    const input = el("textarea", "redirect-input");
+    input.rows = 3;
+    input.maxLength = REDIRECT_MAX;
+    input.placeholder = "Tell this session what to change. It reads it on its next tool call or stop.";
+    label.append(input);
+    const send = el("button", "btn", "Send");
+    send.type = "button";
+    const msg = el("p", "notice form-msg");
+    const actions = el("div", "actions");
+    actions.append(send);
+    const list = el("div", "redirect-msgs");
+    section.append(label, actions, msg, list);
+    box = { section, input, send, msg, list, sending: false };
+    send.addEventListener("click", () => sendRedirect(box, t.id));
+    redirects.set(t.id, box);
+  }
+  fillRedirect(box, t);
+  return box;
+}
+
 function renderView() {
   const view = document.getElementById("view");
   const id = selectedId();
   document.body.dataset.view = id ? "task" : "list";
-  view.replaceChildren();
   if (!id) {
-    view.append(el("p", "v-muted", "Pick a session to see its card."));
+    view.replaceChildren(el("p", "v-muted", "Pick a session to see its card."));
     return;
   }
   const t = state && (state.tasks || []).find((x) => x.id === id);
+  const box = redirects.get(id);
+  if (t && box && box.section.isConnected && box.section.contains(document.activeElement)) {
+    // Matt is typing a redirect: leave the card alone and update only its messages.
+    fillRedirect(box, t);
+    return;
+  }
+  view.replaceChildren();
   if (!t) {
     view.append(el("p", "v-muted", state ? "That session is no longer listed." : "Connecting…"));
     return;

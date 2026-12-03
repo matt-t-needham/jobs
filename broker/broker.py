@@ -2,7 +2,7 @@
 """jobs broker: Jobs' one path for writing to the host (DESIGN.md §9a).
 
 Runs on the host as matt, because what it changes (the todo files and their
-commits, and later redirects and new sessions) is matt's. Its only door is one
+commits, the redirect inboxes, and new sessions) is matt's. Its only door is one
 unix socket: no TCP listener. Every action carries the visitor's Access JWT,
 which the broker verifies itself (signature, audience, expiry), so it doesn't
 trust the container. Every action is audited, without its text.
@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # collector.py:
 import collector  # noqa: E402
 from broker import todos as TODOS  # noqa: E402  (the package is importable from the repo root inserted above)
 from broker import tick as TICK  # noqa: E402
+import inbox as INBOX  # noqa: E402
 
 log = logging.getLogger("broker")
 
@@ -38,6 +39,7 @@ UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 MAX_REQUEST = 64 * 1024
 PR_CACHE_S = 60             # how long a repo's PR list is reused
 PR_MERGED_DAYS = 14         # merged PRs older than this leave the board
+INBOX_MAX_SESSIONS = 300    # sessions one `inbox` call may ask about
 
 
 class BrokerError(Exception):
@@ -59,10 +61,13 @@ class Settings:
     todos_repo: Optional[Path] = None  # the checkout that holds todosDir; changes are committed here
     project_dirs: Dict[str, str] = field(default_factory=dict)  # project name -> local folder
     claude_bin: str = "claude"         # for Start now: the usage check and the agent
+    # Redirects: one <sessionId>.jsonl each. hook.py finds it as its spool's sibling, so the
+    # two agree only while this stays ~/jobs/inbox beside ~/jobs/spool.
+    inbox_dir: Path = field(default_factory=INBOX.default_dir)
 
 
 class Broker:
-    ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs")
+    ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs", "redirect", "inbox")
 
     def __init__(self, cfg: Settings, verify: Callable[[str], bool],
                  usage: Optional[Callable[[], "TICK.Usage"]] = None) -> None:
@@ -215,6 +220,45 @@ class Broker:
         if commit_error:
             raise BrokerError(f"started, but the todo change wasn't committed: {commit_error}", 500)
         return {"project": project, "todoId": item_id, "state": 2, "branch": entry["branch"]}
+
+    # Redirects (DESIGN.md §9d) ---------------------------------------------------
+
+    def _redirect(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Queue Matt's message for one session. hook.py hands it over on the session's next
+        tool call or stop; nothing here wakes an idle session."""
+        sid = req.get("sessionId")
+        if not isinstance(sid, str):   # dispatch already refused a non-UUID
+            raise BrokerError("sessionId is needed", 400)
+        text = req.get("text")
+        if not isinstance(text, str):
+            raise BrokerError("text is needed", 400)
+        try:
+            rec = INBOX.add_message(self.cfg.inbox_dir, sid, text)
+        except ValueError as e:
+            raise BrokerError(str(e), 400)
+        except OSError as e:
+            raise BrokerError(f"the message could not be queued: {e.strerror}", 500)
+        return {"sessionId": sid, "messageId": rec["id"], "at": rec["at"], "state": INBOX.QUEUED}
+
+    def _inbox(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Each named session's messages, with state. The text goes back only to the
+        authenticated page that sent it. Sessions without an inbox are left out."""
+        sids = req.get("sessionIds")
+        if not isinstance(sids, list) or not all(isinstance(s, str) and UUID.fullmatch(s) for s in sids):
+            raise BrokerError("sessionIds must be a list of session ids", 400)
+        if len(sids) > INBOX_MAX_SESSIONS:
+            raise BrokerError(f"at most {INBOX_MAX_SESSIONS} sessions", 400)
+        sessions = []
+        for sid in dict.fromkeys(sids):
+            try:
+                msgs, bad = INBOX.messages(self.cfg.inbox_dir, sid)
+            except OSError as e:
+                sessions.append({"sessionId": sid, "messages": [], "error": f"cannot read its inbox: {e.strerror}"})
+                continue
+            if msgs or bad:
+                sessions.append({"sessionId": sid, "messages": msgs,
+                                 "error": f"{bad} unreadable line(s) in its inbox" if bad else None})
+        return {"sessions": sessions}
 
     def _prs(self, _req: Dict[str, Any]) -> Dict[str, Any]:
         """Each configured repo's pull requests, from gh as matt. Cached for PR_CACHE_S.
