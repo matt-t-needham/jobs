@@ -89,8 +89,10 @@ def test_pr_list_hides_old_merges_keeps_github_links_and_shows_errors(broker, mo
 def test_an_edit_from_a_stale_view_is_refused(broker):
     target = item_id(broker, "Fix sync")
     first = call(broker, action="todo_edit", project="jobs", todoId=target, expectedText="Fix sync",
-                 expected=1, text="Fix sync retries", why="", notes="")
-    assert first["ok"] and first["todoId"] != target   # the id follows the text
+                 expected=1, text="Fix sync retries\nwith backoff", why="", notes="")
+    assert first["ok"] and first["todoId"] != target   # the id follows the text's first line
+    listed = next(i for i in call(broker, action="todos")["projects"][0]["items"] if i["id"] == first["todoId"])
+    assert (listed["text"], listed["more"]) == ("Fix sync retries", "with backoff")
     # A second tab still showing the old text: refused, and the first edit stands.
     again = call(broker, action="todo_edit", project="jobs", todoId=first["todoId"],
                  expectedText="Fix sync", expected=1, text="Something else", why="", notes="")

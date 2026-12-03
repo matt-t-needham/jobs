@@ -131,7 +131,7 @@ class Broker:
                 projects.append({"name": name, "items": [], "error": f"cannot read the todo file: {e.strerror}"})
                 continue
             projects.append({"name": name, "error": None, "items": [
-                {"id": i.id, "state": i.state, "text": i.text, "section": i.section,
+                {"id": i.id, "state": i.state, "text": i.text, "more": i.more, "section": i.section,
                  "author": i.author, "why": i.why, "notes": i.notes} for i in items]})
         return {"projects": projects}
 

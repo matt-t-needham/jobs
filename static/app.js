@@ -613,17 +613,20 @@ function renderView() {
 
 // ---------------------------------------------------------------- Todos
 // Every project's todo file (bix-infra/todos/<project>.md) as one list, from the broker
-// (DESIGN.md §12). Four states, each with its own shape as well as a word: 0 not ready,
-// 1 ready to start, 2 in progress, 3 done. The broker writes the files; this page asks it
-// for one change at a time, naming what it saw, and shows the broker's reason when it
-// refuses (a stale view, the usage limits, a project already busy).
+// (DESIGN.md §12). Five states, each with its own shape as well as a word: 0 not ready,
+// 1 ready to start, 2 in progress, 3 done, 4 dismissed. The broker writes the files; this
+// page asks it for one change at a time, naming what it saw, and shows the broker's reason
+// when it refuses (a stale view, the usage limits, a project already busy).
 
-const TODO_STATES = ["Not ready", "Ready to start", "In progress", "Done"];
+const TODO_STATES = ["Not ready", "Ready to start", "In progress", "Done", "Dismissed"];
+// The list's order by state: the work still open first, done last.
+const STATE_ORDER = [0, 1, 2, 4, 3];
 const STATE_FILTERS = [
   { value: "pending", label: "Pending", keep: (s) => s < 3 },
   { value: "0", label: "Not ready", keep: (s) => s === 0 },
   { value: "1", label: "Ready to start", keep: (s) => s === 1 },
   { value: "2", label: "In progress", keep: (s) => s === 2 },
+  { value: "4", label: "Dismissed", keep: (s) => s === 4 },
   { value: "3", label: "Done", keep: (s) => s === 3 },
   { value: "all", label: "All states", keep: () => true },
 ];
@@ -745,11 +748,16 @@ function select(label, value, options, onChange) {
   return wrap;
 }
 
+// The kept todos by state (STATE_ORDER), then project, then their order in the file.
 function filtered() {
   const keep = (STATE_FILTERS.find((f) => f.value === todoFilter.state) || STATE_FILTERS[0]).keep;
-  return allTodos().filter((t) => keep(t.state)
+  const rank = (s) => { const i = STATE_ORDER.indexOf(s); return i < 0 ? STATE_ORDER.length : i; };
+  return allTodos().map((t, i) => [t, i]).filter(([t]) => keep(t.state)
     && (!todoFilter.project || t.project === todoFilter.project)
-    && (!todoFilter.author || authorKind(t.author) === todoFilter.author));
+    && (!todoFilter.author || authorKind(t.author) === todoFilter.author))
+    .sort(([a, i], [b, j]) => rank(a.state) - rank(b.state)
+      || (a.project < b.project ? -1 : a.project > b.project ? 1 : 0) || i - j)
+    .map(([t]) => t);
 }
 
 function todoListRow(t) {
@@ -798,17 +806,29 @@ function renderTodoList() {
   document.getElementById("empty").hidden = true;
 }
 
+// A multi-line field that grows with what's typed (up to a cap, then it scrolls).
 function field(label, name, value, required) {
   const wrap = el("label", "field");
   wrap.append(el("span", "bix-label", label));
-  const input = el("input");
-  input.type = "text";
+  const input = el("textarea");
   input.name = name;
   input.value = value || "";
   input.required = !!required;
   input.autocomplete = "off";
+  input.rows = 2;
+  const grow = () => {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight + 2, window.innerHeight * 0.6) + "px";
+  };
+  input.addEventListener("input", grow);
+  requestAnimationFrame(grow);   // once it's in the page and has a width
   wrap.append(input);
   return wrap;
+}
+
+// A todo's whole text: its first line (the title) and any later lines.
+function fullText(t) {
+  return t.more ? t.text + "\n" + t.more : t.text;
 }
 
 function button(text, cls, onClick) {
@@ -833,7 +853,7 @@ function todoForm(t) {
     form.append(select("Project", todoFilter.project || (projects[0] || [""])[0], projects, () => {}));
     form.lastChild.querySelector("select").name = "project";
   }
-  form.append(field("Todo", "text", t && t.text, true), field("Why", "why", t && t.why),
+  form.append(field("Todo", "text", t && fullText(t), true), field("Why", "why", t && t.why),
     field("Notes", "notes", t && t.notes));
   const actions = el("div", "actions");
   const save = el("button", "btn", t ? "Save" : "Add");
@@ -877,13 +897,16 @@ function todoActions(t) {
     nodes.push(button("Release", "btn quiet", set(1,
       "Release this todo back to ready to start? The agent working on it stops being its owner.")));
   }
-  if (t.state !== 3) {
+  if (t.state <= 2) {
     nodes.push(button("Edit", "btn quiet", () => {
       formOpen = location.hash;
       todoMsg = null;
       renderTodoView(true);
     }));
+    nodes.push(button("Mark complete", "btn quiet", set(3, "Mark this todo done? Done can't be undone here.")));
+    nodes.push(button("Dismiss", "btn quiet", set(4, "Dismiss this todo? It moves to Dismissed, and Restore brings it back.")));
   }
+  if (t.state === 4) nodes.push(button("Restore", "btn", set(0)));
   const row = el("div", "actions");
   row.append(...nodes);
   return row;
@@ -923,6 +946,7 @@ function renderTodoView(force) {
   }
   const head = el("header", "v-head");
   head.append(el("h2", "v-title", t.text));
+  if (t.more) head.append(el("p", "v-text todo-text", t.more));
   head.append(joined([el("span", "mono", t.project), el("span", null, t.author), t.section ? el("span", null, t.section) : null]));
   view.append(head);
   const status = el("p", "v-status");
@@ -932,8 +956,8 @@ function renderTodoView(force) {
     view.append(block("Edit", [todoForm(t)]));
     return;
   }
-  view.append(block("Why", [t.why ? el("p", "v-text", t.why) : muted("Not given.")]));
-  if (t.notes) view.append(block("Notes", [el("p", "v-text", t.notes)]));
+  view.append(block("Why", [t.why ? el("p", "v-text todo-text", t.why) : muted("Not given.")]));
+  if (t.notes) view.append(block("Notes", [el("p", "v-text todo-text", t.notes)]));
   view.append(block("Actions", [todoActions(t)]));
 }
 
@@ -949,7 +973,7 @@ function renderTodos() {
 // Each project's todo counts and its pull requests. A todo opens in the Todos view.
 
 function projectCounts(p) {
-  const counts = [0, 0, 0, 0];
+  const counts = TODO_STATES.map(() => 0);
   for (const it of p.items) counts[it.state] += 1;
   return counts;
 }
@@ -1019,7 +1043,7 @@ function renderProjectView(name) {
   view.append(head);
 
   if (p.error) view.append(el("p", "notice", p.error));
-  for (let s = 0; s < 4; s += 1) {
+  for (const s of STATE_ORDER) {
     const items = p.items.filter((it) => it.state === s);
     const list = el("ul", "steps");
     for (const it of items) list.append(todoRow(name, it));
