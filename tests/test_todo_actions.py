@@ -18,8 +18,7 @@ def broker(tmp_path):
     (todos / "jobs.md").write_text(TODO)
     (todos / "GUIDE.md").write_text("not a list")
     state = tmp_path / "state"
-    cfg = B.Settings(socket_path=state / "b.sock", approval_path=state / "a.sock", state_dir=state,
-                     claude_bin="/bin/false", claude_home=tmp_path / "claude", roots=[tmp_path],
+    cfg = B.Settings(socket_path=state / "b.sock", state_dir=state,
                      aud="aud", team="team", todos_dir=todos, repos={"jobs": "owner/jobs"})
     return B.Broker(cfg, verify=lambda t: t == TOKEN)
 

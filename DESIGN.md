@@ -397,48 +397,35 @@ has the commands and gotchas.
   names. Transcript text reaches the web only through this route, behind Access
   (workbench plan decision 2). The same redaction runs on goal and now.
 
-## 9a. The workbench broker (phase 3, built 2026-11-19)
+## 9a. The broker (built 2026-11-19; Open view removed 2026-12-03)
 
-Plan: `bix-ai/PLAN-workbench.md` §4. The broker is `broker/broker.py`, a host daemon
-running as matt, so the sessions it starts are matt's sessions. It is the only thing that
-starts, resumes or stops Claude Code for the web.
+The broker is `broker/broker.py`, a host daemon running as matt (`jobs-broker.service`).
+It is Jobs' only path for writing to the host: the jobs container never writes into the
+apps tree. Today it serves `todos`, `todo_set` and `prs` (§12). Later pieces add todo
+writes, redirects, Start now, fresh-eyes reviews and summaries here, under the same rules.
 
-- **Two unix sockets, nothing on TCP.** `~/jobs/broker/broker.sock` takes the web actions
-  (`start`, `send`, `events`, `approve`, `stop`, `release`, `take_over`). `approval.sock`
-  takes only `approval_request`, from `approval.py`. Each refuses the other's actions. Only
-  the web socket is ever mounted into a container. A container holding a ticket therefore
-  can't approve its own tool calls.
-- **Access checked by the broker.** Every web action carries the visitor's Access JWT
+Jobs is not a place to chat with sessions. The Open view (in-browser chat, transcript
+history, tool approvals, take-over and release) was removed on 2026-12-03, with its
+`claude -p` stream-json drivers, `approval.py` and `approval.sock`.
+
+- **One unix socket, nothing on TCP.** `~/jobs/broker/broker.sock`, created owner-only.
+  The jobs container gets it alone, bind-mounted as a file (`JOBS_BROKER_SOCKET`), and
+  forwards only the actions and fields in web.py's `BROKER_ACTIONS` / `BROKER_FIELDS`
+  (`POST /api/broker/<action>`).
+- **Access checked by the broker.** Every action carries the visitor's Access JWT
   (`cf-access-jwt-assertion`, forwarded by the jobs route). The broker verifies signature,
   audience, issuer and expiry itself, as `auth.py` does. Anything else is a 403. The
   broker won't start until `aud` is set in `config/broker.json`.
-- **One driver per session.** The web driver is one `claude -p` stream-json process per
-  session, with `--resume` (or `--session-id` for a new one). A terminal holding the session
-  is refused, until `take_over`. `take_over` only sends SIGTERM when the session file says
-  `idle` and the transcript has been quiet for 10 s, since the session file can lag mid-turn.
-  The conversation stays on disk, and the next `send` resumes it (tested live, see the PR).
-- **Permissions.** Each driver gets `--permission-prompt-tool mcp__jobs-approval__approve`
-  and `--permission-prompts host`. A tool call that needs approval goes to `approval.py`,
-  which blocks on the broker until the visitor allows or denies. A timeout, an unreachable
-  broker, or an unclear reply is a deny.
-- **Event numbers outlive the process.** The broker keeps each session's recent events in a
-  ring, numbered across drivers, so a client's cursor survives a stop and a resume.
-- **Send is idempotent.** A client id seen before is accepted without being delivered twice.
-  A send while the session is answering is refused (409).
-- **Working directory from disk.** The client never names a directory. The broker takes the
-  session's cwd from its session file or from its transcript, and checks it against the
-  allowed roots.
-- **Shown to the web:** text, the names of tools and whether they failed. Tool inputs and
-  outputs stay on the host, except approval summaries (the command or path, redacted). Text
-  deltas are redacted one at a time, so a secret split across two deltas can slip through
-  until the full message arrives: a known, narrow gap.
-- **Audit.** One line per action: time, action, session, client id (truncated), outcome.
-  Never the message text.
-- **Probe.** `broker/probe.py` checks the front door of a running broker (socket modes,
-  refusals on both sockets, no TCP listener), like `agent-sandbox-check.py`.
-- **Deploy.** The workbench is part of jobs.bix.computer, so it uses the jobs Access app and
-  its audience: no new Access app or hostname. `sudo bash install-broker.sh` installs
-  `jobs-broker.service` and starts it, since `aud` is set in `config/broker.json`.
+- **A fixed action list.** `Broker.ACTIONS` names every action; anything else is refused
+  before a handler runs. A `sessionId`, when an action takes one, must be a UUID.
+- **Audit.** One line per action in `~/jobs/broker/audit.log`: time, action, session,
+  client id (truncated), outcome. Never the request's text.
+- **Probe.** `broker/probe.py` checks the front door of a running broker (socket mode, a
+  refusal without a token, no other socket in its directory, no TCP listener), like
+  `agent-sandbox-check.py`.
+- **Deploy.** Part of jobs.bix.computer, so it uses the jobs Access app and its audience.
+  `sudo bash install-broker.sh` installs `jobs-broker.service`, removes the Open view's
+  leftovers (`approval.sock`, `run/`), starts the unit and runs the probe.
 
 ## 10. Build order
 
@@ -580,10 +567,9 @@ GitHub. A repo that fails to list shows its error, not an empty list.
 The board's approve and release actions call the broker, which edits the todo file under
 the same audit as the rest.
 
-**Model.** Everything started from the workbench (the main agent, project agents and task
-sessions) runs on the most capable model the subscription can use, which is Opus 5.5: the
-Fable alias needs usage credits. The page offers no choice, and the broker ignores any model
-a request names. Revisit when credits or the subscription change.
+**Model.** Everything Jobs starts (the main agent, project agents and task sessions) runs
+on the most capable model the subscription can use, which is Opus 5.5: the Fable alias needs
+usage credits. The page offers no choice. Revisit when credits or the subscription change.
 
 **Built first:** the todo parser and writer (`broker/todos.py`), the broker actions
 `todos`, `todo_set` and `prs`, and the board's Projects view with the todo list and PR

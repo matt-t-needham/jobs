@@ -144,10 +144,10 @@ async def event_stream(body: Callable[[], str], disconnected: Callable[[], Await
         await sleep(1)
 
 
-WORKBENCH_ACTIONS = ("start", "send", "events", "history", "approve", "stop", "release", "take_over",
-                     "todos", "todo_set", "prs")
-WORKBENCH_FIELDS = ("sessionId", "text", "after", "clientId", "approvalId", "allow",
-                    "project", "todoId", "expected", "to")
+# What the page may ask the broker, and the request fields that go through. A new
+# broker action is added here and in the broker's own dispatch table.
+BROKER_ACTIONS = ("todos", "todo_set", "prs")
+BROKER_FIELDS = ("project", "todoId", "expected", "to")
 
 
 def broker_call(socket_path: str, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -160,7 +160,7 @@ def broker_call(socket_path: str, req: Dict[str, Any]) -> Dict[str, Any]:
             line = s.makefile("rb").readline()
     except OSError as e:
         log.error("broker call FAILED: %s", e.strerror or e.__class__.__name__)
-        return {"ok": False, "status": 503, "error": "the workbench broker isn't reachable"}
+        return {"ok": False, "status": 503, "error": "the broker isn't reachable"}
     try:
         resp = json.loads(line)
     except ValueError:
@@ -243,12 +243,12 @@ def create_app(store: Store) -> FastAPI:
         return JSONResponse({"sessionId": task_id, "updatedAt": raw.get("updatedAt"), "turns": kept},
                             headers=headers)
 
-    @app.post("/api/workbench/{action}", dependencies=gated)
-    async def workbench(action: str, request: Request):
-        """Forwards one Open-view action to the broker. The broker checks the Access
-        JWT itself, so this passes the visitor's token along and nothing else from
-        the headers. Only the fields below go through."""
-        if not config.BROKER_SOCKET or action not in WORKBENCH_ACTIONS:
+    @app.post("/api/broker/{action}", dependencies=gated)
+    async def broker(action: str, request: Request):
+        """Forwards one action to the broker. The broker checks the Access JWT
+        itself, so this passes the visitor's token along and nothing else from
+        the headers. Only BROKER_FIELDS go through."""
+        if not config.BROKER_SOCKET or action not in BROKER_ACTIONS:
             raise HTTPException(status_code=404, detail="not found")
         try:
             body = await request.json()
@@ -256,7 +256,7 @@ def create_app(store: Store) -> FastAPI:
             raise HTTPException(status_code=400, detail="not JSON")
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="not an object")
-        req = {k: body[k] for k in WORKBENCH_FIELDS if k in body}
+        req = {k: body[k] for k in BROKER_FIELDS if k in body}
         req["action"] = action
         req["token"] = request.headers.get("cf-access-jwt-assertion", "")
         resp = await asyncio.to_thread(broker_call, config.BROKER_SOCKET, req)
