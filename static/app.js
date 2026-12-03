@@ -1,8 +1,8 @@
 "use strict";
-// jobs UI (the workbench, DESIGN.md §8 and workbench plan §1): follows
-// /api/events (SSE) and draws every task as a row in a list grouped by project.
-// The selected task (#task=<id>) fills the viewport: goal, now, what it is
-// blocked on, and the last few turns. Every string from the server goes in
+// jobs UI (DESIGN.md §8): follows /api/events (SSE) and draws every task as a
+// row in a list grouped by project. The selected task (#task=<id>) fills the
+// viewport: goal, now, what it is blocked on, and the last few turns. The
+// Projects view (#projects) reads todos and PRs from the broker. Every string from the server goes in
 // through textContent: names, details, needs and turns are written by a model
 // and may carry hostile text.
 
@@ -232,343 +232,8 @@ function viewport(t) {
   return v;
 }
 
-// ---------------------------------------------------------------- Open view
-// The whole conversation with one session, through the broker (workbench plan §1).
-// On open it loads the transcript from disk, so a terminal session shows its history,
-// then follows live events by number. New rows are appended, never rebuilt, so the page
-// doesn't flicker and the scroll position holds. The composer is built once per session
-// and kept across polls, so typing survives.
-
-function openId() {
-  const m = /^#open=([A-Za-z0-9_-]{1,64})$/.exec(location.hash);
-  return m ? m[1] : null;
-}
-
-// The session being viewed. `rendered` counts the items already in the log;
-// `live` is the streaming reply's row, which is kept at the end and updated in place.
-let openSession = null;
-
-async function api(action, body) {
-  const r = await fetch("/api/workbench/" + action, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    cache: "no-store",
-  });
-  let data = {};
-  try { data = await r.json(); } catch (err) { data = {}; }
-  if (!r.ok || data.ok === false) {
-    throw new Error(data.error || ("request failed: HTTP " + r.status));
-  }
-  return data;
-}
-
-function historyItem(h) {
-  if (h.kind === "user") return { role: "user", text: h.text };
-  if (h.kind === "text") return { role: "assistant", text: h.text };
-  if (h.kind === "tool") return { role: "tool", text: "used " + h.name };
-  if (h.kind === "tool_result") return { role: "tool", text: "a tool failed" };
-  return null;
-}
-
-function flushPending(o) {
-  if (o.pending) {
-    o.items.push({ role: "assistant", text: o.pending });
-    o.pending = "";
-  }
-}
-
-function applyEvent(o, e) {
-  if (typeof e.seq === "number") o.after = e.seq;
-  switch (e.kind) {
-    case "user":
-      flushPending(o);
-      o.items.push({ role: "user", text: e.text });
-      break;
-    case "delta":
-      o.pending += e.text;
-      break;
-    case "text":
-      o.pending = "";
-      o.items.push({ role: "assistant", text: e.text });
-      break;
-    case "tool":
-      o.lastTool = e.name;
-      o.items.push({ role: "tool", text: "used " + e.name });
-      break;
-    case "tool_result":
-      if (e.error) o.items.push({ role: "tool", text: "a tool failed" });
-      break;
-    case "turn_end":
-      o.pending = "";
-      o.lastTool = null;
-      if (!e.ok) o.items.push({ role: "note", text: "That turn ended with an error." });
-      break;
-    case "driver":
-      o.items.push({ role: "note", text: "The session's process has ended. Send a message to carry on from here." });
-      break;
-    default:
-      break; // approvals are shown from the poll's own list
-  }
-}
-
-function logItem(item) {
-  const d = el("div", "msg " + item.role);
-  d.append(el("span", "who", item.role === "user" ? "You" : item.role === "assistant" ? "Claude" : item.role));
-  d.append(el("p", "turn-text", item.text));
-  return d;
-}
-
-function resetLog(o) {
-  const log = document.getElementById("open-log");
-  log.replaceChildren();
-  o.rendered = 0;
-  o.live = null;
-  o.liveText = null;
-}
-
-function paintApprovals(o) {
-  const sig = JSON.stringify(o.approvals);
-  if (sig === o.approvalSig) return;
-  o.approvalSig = sig;
-  const box = document.getElementById("open-approvals");
-  box.replaceChildren();
-  for (const ap of o.approvals) {
-    const card = el("div", "approval");
-    card.append(el("p", "v-label", "Waiting for your decision"), el("p", "turn-text summary", ap.summary));
-    const row = el("div", "composer-row");
-    const yes = el("button", "btn", "Allow");
-    yes.type = "button";
-    yes.addEventListener("click", () => decide(ap.id, true));
-    const no = el("button", "btn quiet", "Deny");
-    no.type = "button";
-    no.addEventListener("click", () => decide(ap.id, false));
-    row.append(yes, no);
-    card.append(row);
-    box.append(card);
-  }
-}
-
-function paintOpen(o) {
-  if (openSession !== o) return;  // another session has been opened since
-  const log = document.getElementById("open-log");
-  if (!log) return;
-  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-
-  const where = { web: "Driven from the web", terminal: "Running in a terminal", none: "Not running" }[o.driver] || "";
-  const doing = o.busy ? (o.lastTool ? "running " + o.lastTool : "answering…") : null;
-  document.getElementById("open-status").textContent = [where, doing].filter(Boolean).join(" · ");
-
-  const err = document.getElementById("open-error");
-  err.textContent = o.error || "";
-  err.hidden = !o.error;
-
-  // A terminal holds the session: the composer waits behind the one handover card.
-  const inTerminal = o.driver === "terminal";
-  document.getElementById("open-terminal").hidden = !inTerminal;
-  document.getElementById("open-text").disabled = inTerminal;
-  document.getElementById("open-send").disabled = inTerminal;
-
-  while (o.rendered < o.items.length) {
-    log.insertBefore(logItem(o.items[o.rendered]), o.live || null);
-    o.rendered += 1;
-  }
-  if (o.pending) {
-    if (!o.live) {
-      o.live = logItem({ role: "assistant", text: "" });
-      o.live.classList.add("live");
-      o.liveText = o.live.querySelector(".turn-text");
-      log.append(o.live);
-    }
-    o.liveText.textContent = o.pending;
-  } else if (o.live) {
-    o.live.remove();
-    o.live = null;
-    o.liveText = null;
-  }
-  if (nearBottom) log.scrollTop = log.scrollHeight;
-
-  paintApprovals(o);
-}
-
-async function loadHistory(o) {
-  try {
-    const r = await api("history", { sessionId: o.id });
-    o.items = [];
-    if (r.truncated) o.items.push({ role: "note", text: "Only the end of a long conversation is shown." });
-    for (const h of r.items) {
-      const item = historyItem(h);
-      if (item) o.items.push(item);
-    }
-    o.after = r.cursor;
-    o.pending = "";
-    o.lastTool = null;
-    o.loaded = true;
-    o.error = null;
-  } catch (err) {
-    o.error = err.message;
-  }
-  if (openSession === o) {
-    resetLog(o);
-    paintOpen(o);
-    if (o.loaded) pollOpen(o);  // don't wait for the next tick to learn who's driving
-  }
-}
-
-async function pollOpen(o) {
-  if (!o.loaded || o.inFlight) return;
-  o.inFlight = true;
-  try {
-    const r = await api("events", { sessionId: o.id, after: o.after });
-    if (r.reset) {
-      // The broker restarted since we last looked: our cursor means nothing now. Reload.
-      o.loaded = false;
-      o.inFlight = false;
-      loadHistory(o);
-      return;
-    }
-    if (r.gap) o.items.push({ role: "note", text: "Some earlier messages were too old to fetch." });
-    for (const e of r.events) applyEvent(o, e);
-    o.driver = r.driver;
-    o.busy = r.busy;
-    o.approvals = r.approvals || [];
-    o.error = null;
-  } catch (err) {
-    o.error = err.message;
-  } finally {
-    o.inFlight = false;
-    paintOpen(o);
-  }
-}
-
-// One tick: load the history if that hasn't worked yet, otherwise follow live events.
-function tickOpen(o) {
-  if (openSession !== o) return;
-  if (!o.loaded) loadHistory(o);
-  else pollOpen(o);
-}
-
-async function decide(approvalId, allow) {
-  const o = openSession;
-  try {
-    await api("approve", { sessionId: o.id, approvalId, allow });
-  } catch (err) {
-    o.error = err.message;
-  }
-  pollOpen(o);
-}
-
-function mountOpen(id) {
-  if (openSession && openSession.timer) clearInterval(openSession.timer);
-  const o = {
-    id, loaded: false, after: 0, items: [], rendered: 0, pending: "", live: null, liveText: null,
-    approvals: [], approvalSig: "", driver: "", busy: false, lastTool: null, error: null,
-    inFlight: false, timer: null,
-  };
-  openSession = o;
-  const view = document.getElementById("view");
-  view.replaceChildren();
-  const back = el("a", "back", "Back to the task");
-  back.href = "#task=" + encodeURIComponent(id);
-  const head = el("header", "v-head");
-  const status = el("p", "meta");
-  status.id = "open-status";
-  head.append(el("h2", "v-title", "Conversation"), status);
-  const err = el("p", "notice");
-  err.id = "open-error";
-  err.setAttribute("role", "alert");
-  err.hidden = true;
-
-  const term = el("section", "approval");
-  term.id = "open-terminal";
-  term.hidden = true;
-  const cmd = el("p", "mono", "claude --resume " + id);
-  const takeBtn = el("button", "btn", "Continue here");
-  takeBtn.type = "button";
-  term.append(
-    el("p", "v-label", "Running in a terminal"),
-    el("p", "turn-text", "Messages from here can't reach that terminal. Continue here stops its Claude process; the conversation is kept. To go back, run this from the project folder in the terminal:"),
-    cmd,
-    el("div", "composer-row"),
-  );
-  term.lastChild.append(takeBtn);
-  takeBtn.addEventListener("click", async () => {
-    if (!window.confirm("Stop the terminal's Claude process and continue here? The conversation is kept.")) return;
-    try {
-      const r = await api("take_over", { sessionId: id });
-      if (!r.released) o.error = "Nothing was holding the session any more.";
-    } catch (e) {
-      o.error = e.message;
-    }
-    pollOpen(o);
-  });
-
-  const log = el("div", "log");
-  log.id = "open-log";
-  log.setAttribute("aria-live", "polite");
-  const approvals = el("div");
-  approvals.id = "open-approvals";
-
-  const form = el("form", "composer");
-  const text = el("textarea");
-  text.id = "open-text";
-  text.rows = 3;
-  text.placeholder = "Message";
-  text.setAttribute("aria-label", "Message");
-  const row = el("div", "composer-row");
-  const send = el("button", "btn", "Send");
-  send.type = "submit";
-  send.id = "open-send";
-  const stop = el("button", "btn quiet", "Stop");
-  stop.type = "button";
-  stop.id = "open-stop";
-  row.append(send, stop);
-  form.append(text, row);
-
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const msg = text.value.trim();
-    if (!msg) return;
-    send.disabled = true;
-    try {
-      const clientId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random();
-      // The broker picks the model (the top one available); the page doesn't choose.
-      await api("send", { sessionId: id, text: msg, clientId });
-      text.value = "";
-      o.busy = true;
-      o.error = null;
-    } catch (e2) {
-      o.error = e2.message;
-    } finally {
-      send.disabled = false;
-      pollOpen(o);
-    }
-  });
-  stop.addEventListener("click", async () => {
-    try { await api("stop", { sessionId: id }); } catch (e3) { o.error = e3.message; }
-    pollOpen(o);
-  });
-
-  view.append(back, head, err, term, log, approvals, form);
-  // The page shows "loading" until the transcript arrives; the tick keeps retrying if it fails.
-  o.timer = setInterval(() => tickOpen(o), 1500);
-  loadHistory(o);
-}
-
 function renderView() {
   const view = document.getElementById("view");
-  const oid = openId();
-  if (oid) {
-    document.body.dataset.view = "task";
-    if (!openSession || openSession.id !== oid || document.getElementById("open-log") === null) {
-      mountOpen(oid);
-    }
-    return;
-  }
-  if (openSession && openSession.timer) {
-    clearInterval(openSession.timer);
-    openSession = null;
-  }
   const id = selectedId();
   document.body.dataset.view = id ? "task" : "list";
   view.replaceChildren();
@@ -584,9 +249,7 @@ function renderView() {
   loadContext(t);
   const back = el("a", "back", "All tasks");
   back.href = "#";
-  const open = el("a", "back open-link", "Open the conversation");
-  open.href = "#open=" + encodeURIComponent(t.id);
-  view.append(back, open, viewport(t));
+  view.append(back, viewport(t));
 }
 
 // ---------------------------------------------------------------- Projects
@@ -600,6 +263,23 @@ let projectsData = null;        // { projects: [{ name, items, error }] }
 let prsData = null;             // { repos: [{ project, repo, prs, error }] }
 let projectsErr = null;
 let projectsFetchedAt = 0;
+
+// One action on the broker, through the jobs server. A refusal throws with the
+// broker's message, which the page shows.
+async function api(action, body) {
+  const r = await fetch("/api/broker/" + action, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  let data = {};
+  try { data = await r.json(); } catch (err) { data = {}; }
+  if (!r.ok || data.ok === false) {
+    throw new Error(data.error || ("request failed: HTTP " + r.status));
+  }
+  return data;
+}
 
 function inProjects() {
   return /^#projects$|^#project=/.test(location.hash);
@@ -749,10 +429,6 @@ function renderProjectView(name) {
 function renderProjectsView() {
   const view = document.getElementById("view");
   const name = selectedProject();
-  if (openSession && openSession.timer) {
-    clearInterval(openSession.timer);
-    openSession = null;
-  }
   document.body.dataset.view = name ? "task" : "list";
   if (!name) {
     view.replaceChildren(el("p", "v-muted", "Pick a project to see its todos and pull requests."));

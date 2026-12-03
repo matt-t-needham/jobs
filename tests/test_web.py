@@ -98,31 +98,35 @@ def test_context_serves_only_listed_tasks_and_known_turn_fields(local, monkeypat
     assert c.get("/api/tasks/..%2Fs1/context").status_code == 404
 
 
-def test_workbench_is_off_without_a_broker_socket(local, monkeypatch):
+def test_broker_proxy_is_off_without_a_broker_socket(local, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "")
-    r = client(web.Store()).post("/api/workbench/events", json={"sessionId": "x"})
+    r = client(web.Store()).post("/api/broker/todos", json={})
     assert r.status_code == 404
 
 
-def test_workbench_forwards_only_known_fields_and_the_visitors_token(local, monkeypatch):
+def test_broker_proxy_forwards_only_known_fields_and_the_visitors_token(local, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
     seen = {}
 
     def fake(socket_path, req):
         seen.update(req)
-        return {"ok": False, "status": 409, "error": "busy"}
+        return {"ok": False, "status": 409, "error": "stale"}
 
     monkeypatch.setattr(web, "broker_call", fake)
     r = client(web.Store()).post(
-        "/api/workbench/send", json={"sessionId": "s", "text": "hi", "cwd": "/etc", "token": "mine"},
+        "/api/broker/todo_set",
+        json={"project": "jobs", "todoId": "a", "expected": 0, "to": 1, "cwd": "/etc", "token": "mine"},
         headers={"cf-access-jwt-assertion": "visitor-jwt"})
-    assert r.status_code == 409 and r.json()["error"] == "busy"
-    assert seen == {"action": "send", "token": "visitor-jwt", "sessionId": "s", "text": "hi"}
+    assert r.status_code == 409 and r.json()["error"] == "stale"
+    assert seen == {"action": "todo_set", "token": "visitor-jwt",
+                    "project": "jobs", "todoId": "a", "expected": 0, "to": 1}
 
 
-def test_workbench_refuses_actions_it_doesnt_proxy(local, monkeypatch):
+def test_broker_proxy_refuses_actions_it_doesnt_forward(local, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
-    assert client(web.Store()).post("/api/workbench/approval_request", json={}).status_code == 404
+    c = client(web.Store())
+    for action in ("send", "take_over", "approval_request"):
+        assert c.post(f"/api/broker/{action}", json={}).status_code == 404
 
 
 def test_no_snapshot_yet(local):

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Checks a running broker's front door (workbench plan, phase 3), like
+"""Checks a running broker's front door (DESIGN.md §9a), like
 agent-sandbox-check.py does for the agent runner. Run as matt on the host:
 
     python3 -I broker/probe.py [--state ~/jobs/broker]
 
-Each check prints PASS or FAIL. Exit 0 only if every check passes. It sends no
-work to Claude: every request is one that must be refused.
+Each check prints PASS or FAIL. Exit 0 only if every check passes. It changes
+nothing: every request is one that must be refused.
 """
 from __future__ import annotations
 
@@ -40,23 +40,19 @@ def check_mode(path: Path) -> Tuple[bool, str]:
     return private, f"{path.name} is mode {oct(stat.S_IMODE(st.st_mode))}, owner uid {st.st_uid}"
 
 
-def check_refused_without_token(web: Path) -> Tuple[bool, str]:
-    r = ask(web, {"action": "events", "sessionId": "00000000-0000-0000-0000-000000000000", "after": 0})
+def check_refused_without_token(sock: Path) -> Tuple[bool, str]:
+    r = ask(sock, {"action": "todos"})
     ok = r is not None and r.get("ok") is False and r.get("status") == 403
-    return ok, f"unauthenticated events -> {r and r.get('status')}"
+    return ok, f"unauthenticated todos -> {r and r.get('status')}"
 
 
-def check_no_approval_on_web(web: Path) -> Tuple[bool, str]:
-    r = ask(web, {"action": "approval_request", "ticket": "x", "tool_name": "Bash", "input": {}})
-    ok = r is not None and r.get("status") == 404
-    return ok, f"approval_request on the web socket -> {r and r.get('status')}"
-
-
-def check_no_web_on_approval(approvals: Path) -> Tuple[bool, str]:
-    r = ask(approvals, {"action": "events", "sessionId": "00000000-0000-0000-0000-000000000000",
-                        "after": 0, "token": "x"})
-    ok = r is not None and r.get("status") == 404
-    return ok, f"events on the approval socket -> {r and r.get('status')}"
+def check_only_one_socket(state: Path) -> Tuple[bool, str]:
+    """Nothing else (such as the retired approval.sock) sits beside broker.sock."""
+    try:
+        extra = sorted(p.name for p in state.iterdir() if p.is_socket() and p.name != "broker.sock")
+    except OSError as e:
+        return False, f"cannot list {state}: {e.strerror}"
+    return not extra, "broker.sock only" if not extra else "other sockets: " + ", ".join(extra)
 
 
 def check_no_tcp_listener() -> Tuple[bool, str]:
@@ -72,13 +68,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--state", type=Path, default=Path(os.path.expanduser("~/jobs/broker")))
     args = ap.parse_args(argv)
-    web, approvals = args.state / "broker.sock", args.state / "approval.sock"
+    sock = args.state / "broker.sock"
     checks: List[Tuple[str, Callable[[], Tuple[bool, str]]]] = [
-        ("web socket is private", lambda: check_mode(web)),
-        ("approval socket is private", lambda: check_mode(approvals)),
-        ("web socket refuses a request without an Access token", lambda: check_refused_without_token(web)),
-        ("web socket never takes an approval request", lambda: check_no_approval_on_web(web)),
-        ("approval socket takes nothing else", lambda: check_no_web_on_approval(approvals)),
+        ("socket is private", lambda: check_mode(sock)),
+        ("socket refuses a request without an Access token", lambda: check_refused_without_token(sock)),
+        ("no other socket in the state directory", lambda: check_only_one_socket(args.state)),
         ("no TCP listener", check_no_tcp_listener),
     ]
     failed = 0
