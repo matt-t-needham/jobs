@@ -31,6 +31,9 @@ old summary: the old one is kept only under `lastGood`, which the board labels o
 date. Summary text never goes in the output; the output is one line per action, for
 the cron log in ~/jobs/broker/.
 
+First, each run finalises the fresh-eyes reviews whose process has ended
+(`reviews.finalise_all`, DESIGN.md §9e).
+
     python3 -I broker/summarize.py --config config/broker.json
 
 Stdlib, plus collector.py (redact, slice_hash) from this checkout.
@@ -46,12 +49,13 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import collector  # noqa: E402
+from broker import reviews as REVIEWS  # noqa: E402
 
 MAX_SESSIONS = 15          # session summaries per run
 MAX_PROJECTS = 5           # project roll-ups per run
@@ -114,6 +118,7 @@ class Settings:
     context_dir: Path
     summaries_dir: Path
     snapshot_file: Path
+    reviews_dir: Path = field(default_factory=REVIEWS.default_dir)
 
 
 def project_key(task: Dict[str, Any]) -> Optional[str]:
@@ -501,7 +506,23 @@ def load_settings(raw: Dict[str, Any]) -> Settings:
         context_dir=path("contextDir", "~/jobs/context"),
         summaries_dir=path("summariesDir", "~/jobs/summaries"),
         snapshot_file=path("snapshotFile", "~/jobs/snapshot/state.json"),
+        reviews_dir=path("reviewsDir", "~/jobs/reviews"),
     )
+
+
+def finalise_reviews(reviews_dir: Path) -> int:
+    """Record the result of every fresh-eyes review whose process has ended (DESIGN.md §9e).
+    It runs here, from cron, so a review finishes on the board even if the broker that
+    started it has restarted. Returns 1 when it failed, for cron."""
+    try:
+        running, done, failed = REVIEWS.finalise_all(reviews_dir)
+    except OSError as e:
+        log_line("ERROR", f"reviews: finalising FAILED ({e.strerror or e.__class__.__name__})")
+        return 1
+    if done or failed:
+        log_line("WARNING" if failed else "INFO",
+                 f"reviews: {done} done, {failed} FAILED, {running} still running")
+    return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -510,7 +531,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--limit", type=int, default=None, help="at most this many sessions (a trial run)")
     args = ap.parse_args(argv)
     cfg = load_settings(json.loads(args.config.read_text()))
-    return run(cfg, max_sessions=MAX_SESSIONS if args.limit is None else max(0, args.limit))
+    reviews_rc = finalise_reviews(cfg.reviews_dir)
+    return run(cfg, max_sessions=MAX_SESSIONS if args.limit is None else max(0, args.limit)) or reviews_rc
 
 
 if __name__ == "__main__":

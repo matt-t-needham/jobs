@@ -43,7 +43,7 @@ def test_card_lands_for_the_session_whose_pid_is_the_parent(ctx):
     assert result == {"content": [{"type": "text", "text": "Status recorded."}], "isError": False}
     body = json.loads((ctx.cards_dir / "abc-123.json").read_bytes())
     assert body == {"goal": "g", "now": None, "steps": [{"text": "s", "done": False}],
-                    "blocked": {"on": "limit", "why": "resets 11:30pm"},
+                    "blocked": {"on": "limit", "why": "resets 11:30pm"}, "readyForReview": False,
                     "sessionId": "abc-123", "updatedAt": 1_000}
 
 

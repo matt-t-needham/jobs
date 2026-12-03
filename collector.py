@@ -34,7 +34,7 @@ SNAPSHOT_VERSION = 1
 TASK_KEYS = (
     "id", "machineId", "projectId", "name", "kind", "status", "detail", "needs",
     "repo", "branch", "startedAt", "lastActivityAt", "costUsd", "tokens", "pid", "alive",
-    "goal", "now", "blocked", "progress", "folder", "contextHash",
+    "goal", "now", "blocked", "progress", "folder", "contextHash", "readyForReview",
 )
 STATUSES = ("needs-you", "stalled", "working", "idle", "dead", "done")
 KINDS = ("interactive", "bg")
@@ -793,20 +793,23 @@ class Collector:
                 status = "stalled"
         return status, needs
 
-    def _card(self, sid: str, now: int, warnings: List[str]) -> Optional[Dict[str, Any]]:
-        """The session's status card, cleaned, or None when there's no fresh one.
+    def _card(self, sid: str, now: int, warnings: List[str]) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """The session's status card, cleaned, or None when there's no fresh one; and its
+        ready-for-review flag, which doesn't expire: a finished session goes quiet, and the
+        review offer must still be there when Matt gets to it.
         status_mcp.py writes cards, but a card is still checked field by field: a
         malformed field is dropped, and an unknown blocked.on is reported."""
         if self.cfg.cards_dir is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid):
-            return None
+            return None, False
         d, err = self.files.read(self.cfg.cards_dir / f"{sid}.json")
         if err:
             warnings.append(f"status card {err}")
         if not isinstance(d, dict):
-            return None
+            return None, False
+        ready = d.get("readyForReview") is True
         updated = int_ms(d.get("updatedAt"))
         if updated is None or now - updated > CARD_MAX_AGE_MS:
-            return None
+            return None, ready
         blocked = d.get("blocked")
         if blocked is not None:
             if isinstance(blocked, dict) and blocked.get("on") in BLOCKED_ON:
@@ -823,7 +826,7 @@ class Collector:
                     if line:
                         steps.append({"text": line, "done": s["done"]})
         return {"goal": text(d.get("goal"), "goal"), "now": text(d.get("now"), "now"),
-                "blocked": blocked, "steps": steps}
+                "blocked": blocked, "steps": steps}, ready
 
     def _context_stale(self, sid: str, mtime_ms: Optional[int]) -> bool:
         # Session ids become file names: refuse anything that could be a path.
@@ -899,7 +902,7 @@ class Collector:
                 [v for v in (tail.mtime_ms, t.session_status_at, t.job_updated_at,
                              hook.at if hook else None) if v is not None] or [0]) or None
             status, needs = self._status(t, hook, last_activity, now, tail.mtime_ms)
-            card = self._card(t.id, now, warnings)
+            card, ready_for_review = self._card(t.id, now, warnings)
             # The session said it's waiting for the person: that beats our guess.
             card_blocked = card["blocked"] if card else None
             if card_blocked and card_blocked["on"] == "you" and status in ("working", "idle", "stalled"):
@@ -949,6 +952,8 @@ class Collector:
                 "folder": folder_label(t.cwd, rule.root),
                 # Which slice the summaries should be of (None: no slice written).
                 "contextHash": self.context_hash.get(t.id),
+                # The session says its PR is ready for a fresh-eyes review (DESIGN.md §9e).
+                "readyForReview": ready_for_review,
             })
         alive_ids = {t.id for t in drafts.values() if t.alive}
         if self.cfg.context_dir is not None:
