@@ -12,6 +12,7 @@ off sys.path. See DESIGN.md for the data sources and the status rules.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -33,7 +34,7 @@ SNAPSHOT_VERSION = 1
 TASK_KEYS = (
     "id", "machineId", "projectId", "name", "kind", "status", "detail", "needs",
     "repo", "branch", "startedAt", "lastActivityAt", "costUsd", "tokens", "pid", "alive",
-    "goal", "now", "blocked", "progress",
+    "goal", "now", "blocked", "progress", "folder", "contextHash",
 )
 STATUSES = ("needs-you", "stalled", "working", "idle", "dead", "done")
 KINDS = ("interactive", "bg")
@@ -204,6 +205,20 @@ def text(v: Any, key: str) -> Optional[str]:
         return None
     limit = TEXT_LIMITS[key]
     return v if len(v) <= limit else v[: limit - 1] + "…"
+
+
+def slice_hash(turns: List[Dict[str, Any]]) -> str:
+    """The identity of a context slice's turns. The snapshot carries it as `contextHash`,
+    broker/summarize.py stores it with each summary, and the web compares the two to tell
+    a current summary from an out-of-date one."""
+    raw = json.dumps(turns, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+def folder_label(cwd: str, root: str) -> str:
+    """The cwd relative to its project rule's root, for the session card ("." at the root)."""
+    rel = os.path.normpath(cwd)[len(root):].strip("/")
+    return (rel or ".")[:200]
 
 
 def map_project(cwd: str, rules: List[ProjectRule]) -> Optional[Tuple[ProjectRule, Optional[str]]]:
@@ -640,6 +655,7 @@ class Collector:
         self.pid_domain = own_pid_domain()
         self.versions: set = set()
         self.context_written: Dict[str, int] = {}  # session id -> transcript mtime last written
+        self.context_hash: Dict[str, str] = {}     # session id -> slice_hash of the slice last written
 
     # Sources ------------------------------------------------------------
 
@@ -832,6 +848,7 @@ class Collector:
                 except OSError as e:
                     warnings.append(f"cannot remove a context slice: {e.strerror}")
         self.context_written = {k: v for k, v in self.context_written.items() if k in live}
+        self.context_hash = {k: v for k, v in self.context_hash.items() if k in live}
 
     def snapshot(self) -> Dict[str, Any]:
         now = now_ms()
@@ -898,6 +915,7 @@ class Collector:
                     write_snapshot(self.cfg.context_dir / f"{t.id}.json", {
                         "sessionId": t.id, "updatedAt": tail.mtime_ms, "turns": tail.turns})
                     self.context_written[t.id] = tail.mtime_ms
+                    self.context_hash[t.id] = slice_hash(tail.turns)
                 except OSError as e:
                     warnings.append(f"cannot write a context slice: {e.strerror}")
             tasks.append({
@@ -923,6 +941,9 @@ class Collector:
                 "now": (card and card["now"]) or text(job.get("detail"), "now") or text(tail.now, "now"),
                 "blocked": (card and card["blocked"]) or blocked_view(status, needs),
                 "progress": progress_view(card["steps"]) if card else None,
+                "folder": folder_label(t.cwd, rule.root),
+                # Which slice the summaries should be of (None: no slice written).
+                "contextHash": self.context_hash.get(t.id),
             })
         alive_ids = {t.id for t in drafts.values() if t.alive}
         if self.cfg.context_dir is not None:

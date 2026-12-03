@@ -67,8 +67,8 @@ def test_state_filters_unknown_keys(local):
     store = web.Store()
     store.set(snap())
     body = client(store).get("/api/state").json()
-    assert set(body) == set(web.SNAPSHOT_KEYS)
-    assert tuple(body["tasks"][0]) == collector.TASK_KEYS
+    assert set(body) == set(web.SNAPSHOT_KEYS + web.VIEW_JOIN_KEYS)
+    assert tuple(body["tasks"][0]) == collector.TASK_KEYS + web.TASK_JOIN_KEYS
     assert body["warnings"] == []
 
 
@@ -81,21 +81,63 @@ def test_stale_snapshot_warns_and_fails_healthz(local, monkeypatch):
     assert c.get("/healthz").status_code == 503
 
 
-def test_context_serves_only_listed_tasks_and_known_turn_fields(local, monkeypatch, tmp_path):
-    (tmp_path / "s1.json").write_text(json.dumps({"sessionId": "s1", "updatedAt": 5, "turns": [
-        {"role": "user", "at": 1, "text": "hi", "tool": "secret"},
-        {"role": "tool", "at": 2, "text": "not a turn"},
-    ]}))
-    (tmp_path / "other.json").write_text(json.dumps({"turns": [{"role": "user", "text": "nope"}]}))
-    monkeypatch.setattr(config, "CONTEXT_DIR", tmp_path)
+def task(**over):
+    return {k: None for k in collector.TASK_KEYS} | {"status": "idle", "projectId": "bix"} | over
+
+
+def test_a_failed_summary_is_shown_failed_and_an_old_one_never_as_current(local, monkeypatch, tmp_path):
+    # s1: the last attempt failed; its good summary survives only as `earlier`.
+    # s2: a good summary of an older slice: out of date, not current.
+    (tmp_path / "s1.json").write_text(json.dumps({
+        "summary": None, "at": 2000, "sourceHash": "h1", "ok": False, "error": "claude exited 1",
+        "lastGood": {"summary": "old words", "at": 1000}}))
+    (tmp_path / "s2.json").write_text(json.dumps({
+        "summary": "about the old slice", "at": 1000, "sourceHash": "h-old", "ok": True, "error": None}))
+    (tmp_path / "s3.json").write_text(json.dumps({
+        "summary": "about this slice", "at": 1000, "sourceHash": "h3", "ok": True, "error": None}))
+    monkeypatch.setattr(config, "SUMMARIES_DIR", tmp_path)
     store = web.Store()
-    store.set(snap())
-    c = client(store)
-    body = c.get("/api/tasks/s1/context").json()
-    assert body["turns"] == [{"role": "user", "at": 1, "text": "hi"}]
-    assert body["updatedAt"] == 5
-    assert c.get("/api/tasks/other/context").status_code == 404  # on disk, but not a listed task
-    assert c.get("/api/tasks/..%2Fs1/context").status_code == 404
+    store.set(snap(tasks=[task(id="s1", contextHash="h1"), task(id="s2", contextHash="h2"),
+                          task(id="s3", contextHash="h3")]))
+    got = {t["id"]: t["summary"] for t in client(store).get("/api/state").json()["tasks"]}
+    assert got["s1"]["state"] == "failed" and got["s1"]["text"] is None
+    assert got["s1"]["error"] == "claude exited 1"
+    assert got["s1"]["earlier"] == {"text": "old words", "at": 1000}
+    assert got["s2"]["state"] == "out-of-date"
+    assert got["s3"] == {"state": "current", "text": "about this slice", "at": 1000, "error": None, "earlier": None}
+
+
+def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(local, monkeypatch):
+    monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
+
+    def fake(socket_path, req):
+        assert req == {"action": "prs", "token": "visitor-jwt"}
+        pr = {"title": "t", "url": "https://github.com/o/jobs/pull/1", "draft": False, "updatedAt": 1}
+        return {"ok": True, "repos": [
+            {"project": "jobs", "repo": "o/jobs", "folder": "jobs", "error": None, "prs": [
+                pr | {"number": 1, "state": "MERGED", "branch": "p4-cards"},
+                pr | {"number": 2, "state": "OPEN", "branch": "other"}]},
+            {"project": "infra", "repo": "o/bix-infra", "folder": "bix-infra", "error": None, "prs": [
+                pr | {"number": 9, "state": "OPEN", "branch": "p4-cards"}]},
+            {"project": "watch", "repo": "o/watch", "folder": "materialious", "error": "HTTP 401", "prs": []},
+        ]}
+
+    monkeypatch.setattr(web, "broker_call", fake)
+    store = web.Store()
+    store.set(snap(tasks=[task(id="s1", repo="jobs", branch="p4-cards"),
+                          task(id="s2", repo="jobs", branch=None),
+                          task(id="s3", repo="materialious", branch="p4-cards"),
+                          task(id="s4", repo="health", branch="p4-cards")]))
+    body = client(store).get("/api/state", headers={"cf-access-jwt-assertion": "visitor-jwt"}).json()
+    got = {t["id"]: t["prs"] for t in body["tasks"]}
+    assert [p["number"] for p in got["s1"]["items"]] == [1]       # merged stays; not bix-infra's #9
+    assert got["s1"]["url"] == "https://github.com/o/jobs"
+    assert got["s2"]["items"] == []                                # no branch, no PRs
+    assert got["s3"]["error"] == "HTTP 401" and got["s3"]["items"] == []
+    assert got["s4"] is None                                       # no repo for this folder
+    cards = {c["name"]: c for c in body["cards"]}
+    assert cards["jobs"]["openPrs"] == 1 and cards["jobs"]["sessions"] == ["s1", "s2"]
+    assert cards["materialious"]["openPrs"] is None and cards["materialious"]["prsError"] == "HTTP 401"
 
 
 def test_broker_proxy_is_off_without_a_broker_socket(local, monkeypatch):

@@ -240,3 +240,28 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
   content: ""; position: absolute; left: 3px; top: 0; width: 4px; height: 8px;
   border: solid var(--bix-text-faint, #6c7086); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
+
+/* Project cards (the list's sections): repo link and open PRs, then the roll-up, then
+   the session rows. Summaries that aren't current are dimmed and lead with a shape and
+   words ("Out of date", "Summary failed"), so colour never carries the difference. */
+.card > .meta { margin: 0.35rem 0 0; font-size: 0.8rem; color: var(--bix-text-muted, #7f849c); }
+.card-summary { padding: 0.4rem 0 0.5rem; border-bottom: 1px solid var(--bix-border, #313244); }
+.card-summary .v-text { font-size: 0.88rem; }
+.card-summary .v-status { font-size: 0.85rem; }
+.card-summary .v-muted { font-size: 0.8rem; }
+.v-text.stale { color: var(--bix-text-muted, #7f849c); }
+.earlier-label {
+  margin: 0.6rem 0 0; font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--bix-text-faint, #6c7086);
+}
+.repo-link {
+  color: inherit; text-decoration: underline; text-underline-offset: 3px;
+  text-decoration-color: var(--bix-border-strong, #45475a); overflow-wrap: anywhere;
+}
+.repo-link:hover { text-decoration-color: var(--bix-accent, #fab387); }
+.kv { display: flex; align-items: baseline; gap: 0.75rem; margin: 0.25rem 0 0; font-size: 0.9rem; min-width: 0; }
+.kv .k {
+  flex: none; width: 4.5rem; font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--bix-text-faint, #6c7086);
+}
+.kv > :last-child { min-width: 0; overflow-wrap: anywhere; }

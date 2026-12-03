@@ -1,11 +1,11 @@
 "use strict";
-// jobs UI (DESIGN.md §8): follows /api/events (SSE) and draws every task as a
-// row in a list grouped by project. The selected task (#task=<id>) fills the
-// viewport: goal, now, what it is blocked on, and the last few turns. The Todos
-// view (#todos) lists every project's todos, and the Projects view (#projects) their
-// counts and PRs, both from the broker. Every string from the server goes in
-// through textContent: names, details, needs and turns are written by a model
-// and may carry hostile text.
+// jobs UI (DESIGN.md §8): follows /api/events (SSE) and draws one card per project
+// (its repo, open PRs and a Haiku roll-up) over the rows of its sessions. The selected
+// session (#task=<id>) fills the viewport with its card: status, the Haiku summary, goal,
+// plan, its pull requests and where it runs. The Todos view (#todos) lists every
+// project's todos, and the Projects view (#projects) their counts and PRs, both from the
+// broker. Every string from the server goes in through textContent: names, details,
+// needs and summaries are written by a model and may carry hostile text.
 
 const LABELS = {
   "needs-you": "needs you", stalled: "stalled", working: "working",
@@ -20,9 +20,6 @@ const BLOCKED = {
 
 let state = null;
 let connected = false;
-// Context slices by task id: { key, status: "loading" | "ok" | "error", turns }.
-// The key is the task's last activity, so a slice is refetched only when it changes.
-const contexts = new Map();
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -31,11 +28,14 @@ function el(tag, cls, text) {
   return e;
 }
 
-function mark(status) {
+// A status shape. `label` overrides the status word for screen readers and the tooltip,
+// when the shape is borrowed (a failed summary uses the "!" ring).
+function mark(status, label) {
   const m = el("span", "mark " + status);
+  const words = label || LABELS[status] || status;
   m.setAttribute("role", "img");
-  m.setAttribute("aria-label", LABELS[status] || status);
-  m.title = LABELS[status] || status;
+  m.setAttribute("aria-label", words);
+  m.title = words;
   return m;
 }
 
@@ -62,10 +62,26 @@ function selectedId() {
   return m ? m[1] : null;
 }
 
+function prState(pr) {
+  if (pr.state === "MERGED") return "merged";
+  if (pr.state === "CLOSED") return "closed";
+  return pr.draft ? "draft" : "open";
+}
+
+function outLink(cls, text, href) {
+  const a = el("a", cls, text);
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
+}
+
 function metaParts(t) {
   const where = [t.repo, t.branch].filter(Boolean).join(" · ");
+  const pr = t.prs && t.prs.items.length ? t.prs.items[0] : null;
   return [
     where ? el("span", "mono", where) : null,
+    pr ? el("span", null, "PR #" + pr.number + " " + prState(pr)) : null,
     t.kind === "bg" ? el("span", null, "background") : null,
     ago(t.lastActivityAt),
     typeof t.costUsd === "number" ? el("span", "mono", "$" + t.costUsd.toFixed(2)) : null,
@@ -117,52 +133,76 @@ function renderNotices() {
   }
   for (const w of (state && state.warnings) || []) {
     const p = el("p", "notice");
-    p.append(mark("needs-you"), el("span", null, w));
+    p.append(mark("needs-you", "warning"), el("span", null, w));
     box.append(p);
   }
 }
 
+function muted(text) {
+  return el("p", "v-muted", text);
+}
+
+// A Haiku summary in one of four states. Only "current" shows its text as the summary.
+// Out of date and failed each lead with a shape and words, so neither reads as current,
+// and a failure's earlier text sits under its own "out of date" label.
+function summaryNodes(s, noneText) {
+  if (!s || s.state === "none") return [muted(noneText)];
+  const written = s.at ? "written " + ago(s.at) : null;
+  if (s.state === "current") {
+    return [el("p", "v-text", s.text), muted(["Haiku", written].filter(Boolean).join(" · "))];
+  }
+  if (s.state === "out-of-date") {
+    const line = el("p", "v-status");
+    line.append(mark("stalled", "out of date"),
+      el("span", null, ["Out of date", written, "newer activity since"].filter(Boolean).join(" · ")));
+    return [line, el("p", "v-text stale", s.text)];
+  }
+  const line = el("p", "v-status");
+  line.append(mark("needs-you", "summary failed"),
+    el("span", null, ["Summary failed", s.at ? ago(s.at) : null].filter(Boolean).join(" · ")));
+  const nodes = [line, muted(s.error || "unknown error")];
+  if (s.earlier) {
+    nodes.push(el("p", "earlier-label", ["Earlier summary · out of date",
+      s.earlier.at ? "written " + ago(s.earlier.at) : null].filter(Boolean).join(" · ")));
+    nodes.push(el("p", "v-text stale", s.earlier.text));
+  }
+  return nodes;
+}
+
+// One card per project: name and session count, repo link, open PRs, the roll-up, then
+// its session rows. Projects sort by their most urgent session, then the latest activity.
 function renderList() {
   const root = document.getElementById("projects");
   root.replaceChildren();
   const tasks = (state && state.tasks) || [];
-  for (const proj of (state && state.projects) || []) {
-    const mine = tasks
-      .filter((t) => t.projectId === proj.id)
-      .sort((a, b) => ORDER.indexOf(a.status) - ORDER.indexOf(b.status)
-        || (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
-    if (!mine.length) continue;
-    const sec = el("section");
-    const h = el("h2", "bix-label", proj.name);
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const rank = (t) => ORDER.indexOf(t.status);
+  const cards = ((state && state.cards) || []).map((c) => {
+    const mine = c.sessions.map((id) => byId.get(id)).filter(Boolean)
+      .sort((a, b) => rank(a) - rank(b) || (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+    return { c, mine };
+  }).filter((x) => x.mine.length);
+  cards.sort((a, b) => rank(a.mine[0]) - rank(b.mine[0])
+    || Math.max(...b.mine.map((t) => t.lastActivityAt || 0)) - Math.max(...a.mine.map((t) => t.lastActivityAt || 0)));
+  for (const { c, mine } of cards) {
+    const sec = el("section", "card");
+    const h = el("h2", "bix-label", c.name || "untitled");
     h.append(el("span", "count mono", String(mine.length)));
+    sec.append(h);
+    let prs = null;
+    if (c.prsError) prs = el("span", null, "PRs unavailable: " + c.prsError);
+    else if (typeof c.openPrs === "number") prs = el("span", null, c.openPrs + (c.openPrs === 1 ? " open PR" : " open PRs"));
+    const links = joined([c.repoUrl ? outLink("repo-link mono", c.repo, c.repoUrl) : null, prs]);
+    if (links.childNodes.length) sec.append(links);
+    const roll = el("div", "card-summary");
+    roll.append(...summaryNodes(c.summary, "No roll-up yet."));
+    sec.append(roll);
     const ul = el("ul", "rows");
     mine.forEach((t) => ul.append(row(t)));
-    sec.append(h, ul);
+    sec.append(ul);
     root.append(sec);
   }
   document.getElementById("empty").hidden = !state || tasks.length > 0;
-}
-
-function loadContext(t) {
-  const key = String(t.lastActivityAt);
-  const cached = contexts.get(t.id);
-  if (cached && cached.key === key) return;
-  contexts.set(t.id, { key, status: "loading", turns: [] });
-  fetch("/api/tasks/" + encodeURIComponent(t.id) + "/context", { cache: "no-store" })
-    .then((r) => {
-      if (!r.ok) throw new Error("context request failed: HTTP " + r.status);
-      return r.json();
-    })
-    .then((body) => {
-      contexts.set(t.id, { key, status: "ok", turns: Array.isArray(body.turns) ? body.turns : [] });
-    })
-    .catch((err) => {
-      console.error("jobs: context", err);
-      contexts.set(t.id, { key, status: "error", turns: [] });
-    })
-    .finally(() => {
-      if (selectedId() === t.id) renderView();
-    });
 }
 
 function block(label, nodes) {
@@ -184,23 +224,30 @@ function progressBlock(p) {
   return block("Progress", [head, list]);
 }
 
-function muted(text) {
-  return el("p", "v-muted", text);
+function prList(prs) {
+  return prs.map((pr) => {
+    const d = el("div", "turn");
+    const title = "#" + pr.number + " " + pr.title;
+    d.append(pr.url ? outLink("pr-link", title, pr.url) : el("span", null, title));
+    d.append(joined([el("span", null, prState(pr)), el("span", "mono", pr.branch), ago(pr.updatedAt)]));
+    return d;
+  });
 }
 
-function turn(x) {
-  const d = el("div", "turn");
-  d.append(el("span", "who", x.role === "user" ? "You" : "Claude"));
-  d.append(el("p", "turn-text", x.text));
-  return d;
+// The session's PRs: its repo's PRs whose head branch is the session's branch.
+function sessionPrNodes(t) {
+  if (state.prsError) return [el("p", "notice", "Pull requests unavailable: " + state.prsError)];
+  if (!t.prs) return [muted("No GitHub repo is configured for this folder.")];
+  if (t.prs.error) return [el("p", "notice", "Pull requests: " + t.prs.error)];
+  if (!t.branch) return [muted("No branch known, so no pull requests to match.")];
+  if (!t.prs.items.length) return [muted("None from this branch (open, or merged in the last 14 days).")];
+  return prList(t.prs.items);
 }
 
-function contextNodes(t) {
-  const c = contexts.get(t.id);
-  if (!c || c.status === "loading") return [muted("Loading…")];
-  if (c.status === "error") return [muted("Context is unavailable right now.")];
-  if (!c.turns.length) return [muted("No messages in the transcript yet.")];
-  return c.turns.map(turn);
+function kv(label, value) {
+  const p = el("p", "kv");
+  p.append(el("span", "k", label), value);
+  return p;
 }
 
 function viewport(t) {
@@ -210,15 +257,11 @@ function viewport(t) {
   head.append(joined(metaParts(t)));
   v.append(head);
 
-  v.append(block("Goal", [t.goal ? el("p", "v-text", t.goal) : muted("Not known yet.")]));
-
   const now = el("p", "v-status");
   now.append(mark(t.status), el("span", null, LABELS[t.status] || t.status));
   const nowNodes = [now];
   if (t.now) nowNodes.push(el("p", "v-text", t.now));
   v.append(block("Now", nowNodes));
-
-  if (t.progress) v.append(progressBlock(t.progress));
 
   if (t.blocked) {
     const b = BLOCKED[t.blocked.on] || { label: "Blocked", mark: "stalled" };
@@ -229,7 +272,18 @@ function viewport(t) {
     v.append(block("Blocked", nodes));
   }
 
-  v.append(block("Context", contextNodes(t)));
+  v.append(block("Summary", summaryNodes(t.summary, t.contextHash
+    ? "No summary yet. Summaries are written every 10 minutes."
+    : "Nothing in the transcript to summarise yet.")));
+
+  v.append(block("Goal", [t.goal ? el("p", "v-text", t.goal) : muted("Not known yet.")]));
+  if (t.progress) v.append(progressBlock(t.progress));
+  v.append(block("Pull requests", sessionPrNodes(t)));
+
+  const where = [kv("Folder", el("span", "mono", t.folder || "unknown"))];
+  if (t.prs && t.prs.url) where.push(kv("Repo", outLink("repo-link mono", t.prs.repo, t.prs.url)));
+  where.push(kv("Branch", el("span", "mono", t.branch || "unknown")));
+  v.append(block("Where", where));
   return v;
 }
 
@@ -239,19 +293,19 @@ function renderView() {
   document.body.dataset.view = id ? "task" : "list";
   view.replaceChildren();
   if (!id) {
-    view.append(el("p", "v-muted", "Pick a task to see what it is doing."));
+    view.append(el("p", "v-muted", "Pick a session to see its card."));
     return;
   }
   const t = state && (state.tasks || []).find((x) => x.id === id);
   if (!t) {
-    view.append(el("p", "v-muted", state ? "That task is no longer running." : "Connecting…"));
+    view.append(el("p", "v-muted", state ? "That session is no longer listed." : "Connecting…"));
     return;
   }
-  loadContext(t);
-  const back = el("a", "back", "All tasks");
+  const back = el("a", "back", "All sessions");
   back.href = "#";
   view.append(back, viewport(t));
 }
+
 
 // ---------------------------------------------------------------- Todos
 // Every project's todo file (bix-infra/todos/<project>.md) as one list, from the broker
@@ -625,31 +679,11 @@ function renderProjectList() {
   document.getElementById("empty").hidden = true;
 }
 
-function prState(pr) {
-  if (pr.state === "MERGED") return "merged";
-  if (pr.state === "CLOSED") return "closed";
-  return pr.draft ? "draft" : "open";
-}
-
 function prNodes(repo) {
   if (!repo) return [muted("Loading…")];
   if (repo.error) return [el("p", "notice", "Pull requests: " + repo.error)];
   if (!repo.prs.length) return [muted("No open pull requests, and none merged in the last 14 days.")];
-  return repo.prs.map((pr) => {
-    const d = el("div", "turn");
-    const title = "#" + pr.number + " " + pr.title;
-    if (pr.url) {
-      const a = el("a", "pr-link", title);
-      a.href = pr.url;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      d.append(a);
-    } else {
-      d.append(el("span", null, title));
-    }
-    d.append(joined([el("span", null, prState(pr)), el("span", "mono", pr.branch), ago(pr.updatedAt)]));
-    return d;
-  });
+  return prList(repo.prs);
 }
 
 function todoRow(project, it) {

@@ -7,13 +7,14 @@ a thread. See DESIGN.md §3–4.
 import asyncio
 import json
 import logging
+import os
 import re
 import socket
 import threading
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -22,11 +23,18 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 import auth
 import collector
 import config
+from broker import summarize
 
 log = logging.getLogger("jobs")
 STATIC = Path(__file__).parent / "static"
 SNAPSHOT_KEYS = ("version", "machine", "site", "generatedAt", "claudeVersions", "projects", "tasks", "warnings")
 KEEPALIVE_SECONDS = 15
+# What the web joins onto each task and onto the view (DESIGN.md §9b).
+TASK_JOIN_KEYS = ("summary", "prs")
+VIEW_JOIN_KEYS = ("cards", "prsError")
+PR_CACHE_S = 60          # how long the broker's PR list is reused
+SUMMARY_RELOAD_S = 2     # how often the summaries directory is looked at again
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 CSP = "; ".join([
     "default-src 'none'",
@@ -144,6 +152,180 @@ async def event_stream(body: Callable[[], str], disconnected: Callable[[], Await
         await sleep(1)
 
 
+# ---------------------------------------------------------------- joins
+# The snapshot carries no transcript text and nothing from the network. The web adds the
+# Haiku summaries (files from broker/summarize.py) and the PRs (the broker's `prs` action).
+
+
+class SummaryFiles:
+    """The summaries directory, looked at again at most every SUMMARY_RELOAD_S, and each
+    file re-read only when it changed. Session summaries by id, project roll-ups by key."""
+
+    def __init__(self, path: Optional[Path]) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._files: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
+        self._loaded = float("-inf")
+        self._problem: Optional[str] = None
+
+    def load(self) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        if self.path is None:
+            return {}, {}
+        with self._lock:
+            if time.monotonic() - self._loaded >= SUMMARY_RELOAD_S:
+                self._reload()
+                self._loaded = time.monotonic()
+            sessions: Dict[str, Dict[str, Any]] = {}
+            projects: Dict[str, Dict[str, Any]] = {}
+            for name, (_, _, rec) in self._files.items():
+                if rec is None:
+                    continue
+                if name.startswith(summarize.PROJECT_PREFIX):
+                    projects[name[len(summarize.PROJECT_PREFIX):-5]] = rec
+                else:
+                    sessions[name[:-5]] = rec
+            return sessions, projects
+
+    def _reload(self) -> None:
+        assert self.path is not None
+        problem: Optional[str] = None
+        try:
+            names = [n for n in os.listdir(self.path) if n.endswith(".json") and not n.startswith(".")]
+        except OSError as e:
+            names, problem = [], f"summaries directory unreadable: {e.strerror}"
+        kept: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
+        for n in names:
+            try:
+                st = (self.path / n).stat()
+            except OSError:
+                continue  # replaced between the listing and the stat; next reload
+            hit = self._files.get(n)
+            if hit and hit[:2] == (st.st_mtime_ns, st.st_size):
+                kept[n] = hit
+                continue
+            try:
+                raw = json.loads((self.path / n).read_bytes())
+            except (OSError, ValueError) as e:
+                problem, raw = f"a summary file is unreadable: {e.__class__.__name__}", None
+            kept[n] = (st.st_mtime_ns, st.st_size, raw if isinstance(raw, dict) else None)
+        self._files = kept
+        if problem != self._problem:
+            if problem:
+                log.error("summaries read FAILED: %s", problem)
+            self._problem = problem
+
+
+def _ms(v: Any) -> Optional[int]:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def summary_view(rec: Optional[Dict[str, Any]], current: Optional[str]) -> Dict[str, Any]:
+    """What a card shows. `current` is the hash of what the summary should be of (the
+    task's contextHash, or rollup_hash of a project's good session summaries). Only a good
+    summary of exactly that is "current"; a good one of anything else is "out-of-date"; a
+    failure is "failed", and the last good summary comes only as `earlier`, never as `text`."""
+    out: Dict[str, Any] = {"state": "none", "text": None, "at": None, "error": None, "earlier": None}
+    if rec is None:
+        return out
+    out["at"] = _ms(rec.get("at"))
+    if rec.get("ok") is not True or not isinstance(rec.get("summary"), str):
+        out["state"] = "failed"
+        out["error"] = str(rec.get("error") or "the summary is unreadable")[:200]
+        lg = rec.get("lastGood")
+        if isinstance(lg, dict) and isinstance(lg.get("summary"), str):
+            out["earlier"] = {"text": lg["summary"][:summarize.SUMMARY_CHARS], "at": _ms(lg.get("at"))}
+        return out
+    out["text"] = rec["summary"][:summarize.SUMMARY_CHARS]
+    out["state"] = "current" if current is not None and rec.get("sourceHash") == current else "out-of-date"
+    return out
+
+
+class PrCache:
+    """The broker's PR list, reused for PR_CACHE_S. The broker checks the Access JWT on
+    every action, so a refresh carries the token of the request that triggered it."""
+
+    def __init__(self, socket_path: str) -> None:
+        self.socket_path = socket_path
+        self.repos: List[Dict[str, Any]] = []
+        self.error: Optional[str] = None
+        self._at = float("-inf")
+        self._busy = False
+
+    async def ensure(self, token: str) -> None:
+        if not self.socket_path or self._busy or time.monotonic() - self._at < PR_CACHE_S:
+            return
+        self._busy = True
+        try:
+            resp = await asyncio.to_thread(broker_call, self.socket_path, {"action": "prs", "token": token})
+        finally:
+            self._busy = False
+        self._at = time.monotonic()
+        repos = resp.get("repos")
+        if resp.get("ok") and isinstance(repos, list):
+            self.repos, self.error = [r for r in repos if isinstance(r, dict)], None
+        else:
+            # No list at all: say why, rather than showing no PRs as if there were none.
+            self.repos, self.error = [], str(resp.get("error") or "the broker sent no PR list")[:200]
+
+
+def _repo_url(entry: Optional[Dict[str, Any]]) -> Optional[str]:
+    repo = entry.get("repo") if entry else None
+    return f"https://github.com/{repo}" if isinstance(repo, str) and REPO_RE.fullmatch(repo) else None
+
+
+def _pr(pr: Dict[str, Any]) -> Dict[str, Any]:
+    url = pr.get("url")
+    return {"number": pr.get("number") if isinstance(pr.get("number"), int) else None,
+            "title": str(pr.get("title") or "")[:200],
+            "url": url if isinstance(url, str) and url.startswith("https://github.com/") else None,
+            "state": pr.get("state") if pr.get("state") in ("OPEN", "MERGED", "CLOSED") else None,
+            "draft": pr.get("draft") is True, "branch": str(pr.get("branch") or "")[:120],
+            "updatedAt": _ms(pr.get("updatedAt"))}
+
+
+def session_prs(task: Dict[str, Any], entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The session's repo and its PRs: those whose head branch is the session's branch,
+    open and merged alike (a merged PR keeps its card). None when the folder has no repo."""
+    if entry is None:
+        return None
+    branch = task.get("branch")
+    prs = entry.get("prs") if isinstance(entry.get("prs"), list) else []
+    items = [_pr(p) for p in prs if isinstance(p, dict) and branch and p.get("branch") == branch]
+    return {"repo": entry.get("repo"), "url": _repo_url(entry),
+            "error": str(entry["error"])[:200] if entry.get("error") else None, "items": items}
+
+
+def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
+           projects: Dict[str, Dict[str, Any]], prs: PrCache) -> Dict[str, Any]:
+    """The view plus each task's summary and PRs, and one card per project."""
+    by_folder = {r["folder"]: r for r in prs.repos if isinstance(r.get("folder"), str)}
+    tasks = []
+    cards: Dict[str, Dict[str, Any]] = {}
+    for t in base["tasks"]:
+        entry = by_folder.get(t["repo"]) if isinstance(t.get("repo"), str) else None
+        t = dict(t, summary=summary_view(sessions.get(t.get("id")), t.get("contextHash")),
+                 prs=session_prs(t, entry))
+        tasks.append(t)
+        key = summarize.project_key(t)
+        if key is None:
+            continue
+        if key not in cards:
+            ok_list = entry is not None and not entry.get("error") and isinstance(entry.get("prs"), list)
+            cards[key] = {
+                "key": key, "projectId": t.get("projectId"), "name": t.get("repo") or t.get("projectId"),
+                "repo": entry.get("repo") if entry else None, "repoUrl": _repo_url(entry),
+                "openPrs": sum(1 for p in entry["prs"] if isinstance(p, dict) and p.get("state") == "OPEN")
+                if ok_list else None,
+                "prsError": str(entry["error"])[:200] if entry and entry.get("error") else None,
+                "sessions": [], "summary": None}
+        cards[key]["sessions"].append(t["id"])
+    for key, card in cards.items():
+        good = {sid: sessions[sid] for sid in card["sessions"]
+                if sid in sessions and sessions[sid].get("ok") is True}
+        card["summary"] = summary_view(projects.get(key), summarize.rollup_hash(good) if good else None)
+    return dict(base, tasks=tasks, cards=list(cards.values()), prsError=prs.error)
+
+
 # What the page may ask the broker, and the request fields that go through. A new
 # broker action is added here and in the broker's own dispatch table.
 BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs")
@@ -182,8 +364,15 @@ def create_app(store: Store) -> FastAPI:
         resp.headers["Referrer-Policy"] = "no-referrer"
         return resp
 
+    summaries = SummaryFiles(config.SUMMARIES_DIR)
+    prs = PrCache(config.BROKER_SOCKET)
+
     def current() -> Dict[str, Any]:
-        return view(store.get(), time.time())
+        sessions, projects = summaries.load()
+        return joined(view(store.get(), time.time()), sessions, projects, prs)
+
+    def token(request: Request) -> str:
+        return request.headers.get("cf-access-jwt-assertion", "")
 
     @app.get("/healthz")
     def healthz():
@@ -210,38 +399,9 @@ def create_app(store: Store) -> FastAPI:
         return FileResponse(STATIC / "app.css", media_type="text/css", headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/state", dependencies=gated)
-    def state():
+    async def state(request: Request):
+        await prs.ensure(token(request))
         return JSONResponse(current(), headers={"Cache-Control": "no-store"})
-
-    @app.get("/api/tasks/{task_id}/context", dependencies=gated)
-    def task_context(task_id: str):
-        # Only tasks in the current snapshot, and only ids that are file names
-        # (the collector writes one slice per task, so nothing else can be read).
-        snap = store.get()
-        listed = {t.get("id") for t in (snap or {}).get("tasks", []) if isinstance(t, dict)}
-        if task_id not in listed or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", task_id):
-            raise HTTPException(status_code=404, detail="no such task")
-        headers = {"Cache-Control": "no-store"}
-        empty = {"sessionId": task_id, "updatedAt": None, "turns": []}
-        if config.CONTEXT_DIR is None:
-            return JSONResponse(empty, headers=headers)
-        try:
-            raw = json.loads((config.CONTEXT_DIR / f"{task_id}.json").read_bytes())
-        except FileNotFoundError:
-            return JSONResponse(empty, headers=headers)
-        except (OSError, ValueError) as e:
-            log.error("context slice FAILED for a task: %s", e)
-            return JSONResponse({"ok": False, "reason": "context slice unreadable"}, status_code=503, headers=headers)
-        turns = raw.get("turns") if isinstance(raw, dict) else None
-        if not isinstance(turns, list):
-            log.error("context slice FAILED for a task: not a list of turns")
-            return JSONResponse({"ok": False, "reason": "context slice unreadable"}, status_code=503, headers=headers)
-        # Copy the known fields only, as the snapshot does.
-        kept = [{"role": t.get("role"), "at": t.get("at"), "text": t.get("text")}
-                for t in turns if isinstance(t, dict) and t.get("role") in ("user", "assistant")
-                and isinstance(t.get("text"), str)]
-        return JSONResponse({"sessionId": task_id, "updatedAt": raw.get("updatedAt"), "turns": kept},
-                            headers=headers)
 
     @app.post("/api/broker/{action}", dependencies=gated)
     async def broker(action: str, request: Request):
@@ -258,17 +418,24 @@ def create_app(store: Store) -> FastAPI:
             raise HTTPException(status_code=400, detail="not an object")
         req = {k: body[k] for k in BROKER_FIELDS if k in body}
         req["action"] = action
-        req["token"] = request.headers.get("cf-access-jwt-assertion", "")
+        req["token"] = token(request)
         resp = await asyncio.to_thread(broker_call, config.BROKER_SOCKET, req)
         status = resp.pop("status", 200) if not resp.get("ok") else 200
         return JSONResponse(resp, status_code=status, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/events", dependencies=gated)
     async def events(request: Request):
+        visitor = token(request)
+
         def body() -> str:
             return json.dumps(current(), separators=(",", ":"))
+
+        async def disconnected() -> bool:
+            # Once a second: also when the PR list is refreshed, if it's due.
+            await prs.ensure(visitor)
+            return await request.is_disconnected()
         return StreamingResponse(
-            event_stream(body, request.is_disconnected), media_type="text/event-stream",
+            event_stream(body, disconnected), media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
