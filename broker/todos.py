@@ -2,9 +2,16 @@
 
 Each item is a line `- [N] text`, with optional indented continuation lines (Why, Notes,
 By) that belong to the item above. N is the state: 0 not ready, 1 ready to start,
-2 in progress, 3 done. The legacy checkboxes read as `[ ]` = 0 and `[x]` = 3. An item is
-rewritten to the integer form only when its state changes; everything else in the file is
-kept.
+2 in progress, 3 done, 4 dismissed. The legacy checkboxes read as `[ ]` = 0 and `[x]` = 3.
+An item is rewritten to the integer form only when its state changes; everything else in
+the file is kept.
+
+Text, Why and Notes may span lines. The item line holds the text's first line (the id
+hashes it) and a field line (`  **Why:** ...`) the field's first line; each later line
+follows as a continuation indented four spaces, a blank one as two spaces, so the item's
+block never ends early and nothing typed can start an item, heading or field (those are
+anchored at column 0, or at one to three spaces for a field). Older free-form lines under
+an item, indented two spaces, belong to no field and are kept as they are.
 
 `**By:**` names the author: `Matt`, `agent:<project>/<session name>` or `ai.Bix`. A
 missing or unrecognised By is Matt's.
@@ -28,18 +35,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
-STATES = {0: "not ready", 1: "ready to start", 2: "in progress", 3: "done"}
-ALLOWED_MOVES = {(0, 1), (1, 0), (1, 2), (2, 1), (2, 3)}
-ITEM = re.compile(r"^- \[( |x|[0-3])\] (.*)$")
+STATES = {0: "not ready", 1: "ready to start", 2: "in progress", 3: "done", 4: "dismissed"}
+# 0/1/2 -> 3 is Mark complete and 0/1/2 -> 4 Dismiss, both from the board; 4 -> 0 restores.
+ALLOWED_MOVES = {(0, 1), (1, 0), (1, 2), (2, 1), (2, 3), (0, 3), (1, 3), (0, 4), (1, 4), (2, 4), (4, 0)}
+ITEM = re.compile(r"^- \[( |x|[0-4])\] (.*)$")
 LEGACY = {" ": 0, "x": 3}
 SKIP_FILES = {"GUIDE.md", "ALL.md"}
 PROJECT = re.compile(r"[a-z0-9_-]{1,64}")
-# A continuation field: `  **Why:** text`, also without the bold (`  Why: text`).
-FIELD = re.compile(r"^\s+(?:\*\*)?(Why|Notes|By):(?:\*\*)?\s*(.*?)\s*$")
+# A continuation field: `  **Why:** text`, also without the bold (`  Why: text`). Indented
+# one to three spaces or a tab, never four, so a typed continuation line can't be one.
+FIELD = re.compile(r"^(?: {1,3}|\t)(?:\*\*)?(Why|Notes|By):(?:\*\*)?\s*(.*?)\s*$")
+MORE = "    "         # a field's later lines
+BLANK = "  "          # a blank line inside a field: indented, so the block goes on
+# Line breaks other than \n that some readers split on (str.splitlines): made \n first.
+BREAKS = re.compile(r"\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
 AGENT_BY = re.compile(r"agent:[A-Za-z0-9_.-]{1,64}/\S.{0,119}")
 MATT = "Matt"
-MAX_TEXT = 300
-MAX_FIELD = 1000
+MAX_TEXT = 4000
+MAX_FIELD = 10000
 
 
 class TodoError(ValueError):
@@ -59,6 +72,7 @@ class Item:
     why: str = ""
     notes: str = ""
     end: int = 0       # index just past the item's last continuation line
+    more: str = ""     # the text's lines after the first, "\n"-joined
 
 
 def author_of(by: Optional[str]) -> str:
@@ -84,11 +98,37 @@ def _ids(texts: List[str]) -> List[str]:
 
 
 def _continuation(lines: List[str], i: int) -> int:
-    """Index just past the indented, non-blank lines under the item at i."""
-    j = i + 1
-    while j < len(lines) and lines[j][:1] in (" ", "\t") and lines[j].strip():
+    """Index just past the indented lines under the item at i. An indented blank line
+    belongs to the block only when more of the block follows it."""
+    j = end = i + 1
+    while j < len(lines) and lines[j][:1] in (" ", "\t"):
         j += 1
-    return j
+        if lines[j - 1].strip():
+            end = j
+    return end
+
+
+def _fields(block: List[str]) -> Tuple[Dict[str, List[str]], List[bool]]:
+    """The item's continuation lines read into fields: "text" (the text's later lines), Why,
+    Notes and By, each a list of lines; and for each line, whether it belongs to Why or
+    Notes or to the text (what an edit replaces). A four-space or blank line continues the
+    line before it; any other line (a second Why, a free-form note) belongs to no field."""
+    fields: Dict[str, List[str]] = {"text": []}
+    owned: List[bool] = []
+    cur: Optional[str] = "text"
+    for ln in block:
+        f = FIELD.match(ln)
+        if f:
+            cur = f.group(1) if f.group(1) not in fields else None
+            if cur:
+                fields[cur] = [f.group(2)]
+        elif ln.startswith(MORE) or not ln.strip():
+            if cur:
+                fields[cur].append(ln[len(MORE):].rstrip() if ln.strip() else "")
+        else:
+            cur = None
+        owned.append(cur in ("text", "Why", "Notes"))
+    return fields, owned
 
 
 def parse(text: str) -> List[Item]:
@@ -105,14 +145,13 @@ def parse(text: str) -> List[Item]:
         tag, body = m.group(1), m.group(2).strip()
         legacy = tag in LEGACY
         end = _continuation(lines, i)
-        fields: Dict[str, str] = {}
-        for cont in lines[i + 1:end]:
-            f = FIELD.match(cont)
-            if f and f.group(1) not in fields:
-                fields[f.group(1)] = f.group(2)
+        raw, _ = _fields(lines[i + 1:end])
+        fields = {k: "\n".join(v) for k, v in raw.items()}
         found.append(Item(id="", state=LEGACY[tag] if legacy else int(tag), text=body,
-                          section=section, line=i, legacy=legacy, author=author_of(fields.get("By")),
-                          why=fields.get("Why", ""), notes=fields.get("Notes", ""), end=end))
+                          section=section, line=i, legacy=legacy,
+                          author=author_of(raw["By"][0] if "By" in raw else None),
+                          why=fields.get("Why", ""), notes=fields.get("Notes", ""), end=end,
+                          more=fields["text"]))
     for it, item_id in zip(found, _ids([it.text for it in found])):
         it.id = item_id
     return found
@@ -140,12 +179,14 @@ def set_state(text: str, item_id: str, expected: int, to: int) -> str:
     return "\n".join(lines)
 
 
-def one_line(value: object, field: str, limit: int, required: bool = False) -> str:
-    """A field as one line (whitespace collapsed), so one item stays one item. Takes any
-    request value: a non-string is refused here."""
+def multi_line(value: object, field: str, limit: int, required: bool = False) -> str:
+    """A field as typed, made safe to store: any line break becomes \\n, each line loses its
+    trailing whitespace, and leading and trailing blank lines go (and the first line's
+    indent, which the field line can't hold). Takes any request value: a non-string is
+    refused here."""
     if value is not None and not isinstance(value, str):
         raise TodoError(f"{field} must be a string")
-    v = " ".join((value or "").split())
+    v = "\n".join(ln.rstrip() for ln in BREAKS.sub("\n", value or "").split("\n")).strip()
     if required and not v:
         raise TodoError(f"{field} is required")
     if len(v) > limit:
@@ -153,16 +194,27 @@ def one_line(value: object, field: str, limit: int, required: bool = False) -> s
     return v
 
 
-def _block(state: int, text: str, why: str, notes: str, by: Optional[str]) -> List[str]:
-    """An item in GUIDE.md's form: two trailing spaces break the line in rendered markdown."""
-    lines = [f"- [{state}] {text}"]
+def _field_lines(first: str, value: str) -> List[str]:
+    """`first` + the value's first line, then its later lines as continuations."""
+    head, *rest = value.split("\n")
+    return [first + head] + [MORE + ln if ln else BLANK for ln in rest]
+
+
+def _hard_breaks(block: List[str]) -> List[str]:
+    """GUIDE.md's form: two trailing spaces break the line in rendered markdown, on every
+    line of the block but the last. A blank line stays two spaces."""
+    out = [ln.rstrip() for ln in block]
+    return [ln + "  " if ln.strip() else BLANK for ln in out[:-1]] + out[-1:]
+
+
+def _block(tag: str, text: str, why: str, notes: str) -> List[str]:
+    """The item line and its text's later lines, then Why and Notes."""
+    lines = _field_lines(f"- [{tag}] ", text)
     if why:
-        lines.append(f"  **Why:** {why}")
+        lines += _field_lines("  **Why:** ", why)
     if notes:
-        lines.append(f"  **Notes:** {notes}")
-    if by:
-        lines.append(f"  **By:** {by}")
-    return [ln + "  " for ln in lines[:-1]] + lines[-1:]
+        lines += _field_lines("  **Notes:** ", notes)
+    return lines
 
 
 def skeleton(project: str) -> str:
@@ -173,9 +225,9 @@ def skeleton(project: str) -> str:
 def add_item(text: str, item_text: object, by: str, why: object = "", notes: object = "") -> Tuple[str, str]:
     """(the file with a new not-ready item at the end of ## Pending, the new item's id).
     The section is added before the first ## heading when the file has none."""
-    item_text = one_line(item_text, "text", MAX_TEXT, required=True)
-    why = one_line(why, "why", MAX_FIELD)
-    notes = one_line(notes, "notes", MAX_FIELD)
+    item_text = multi_line(item_text, "text", MAX_TEXT, required=True)
+    why = multi_line(why, "why", MAX_FIELD)
+    notes = multi_line(notes, "notes", MAX_FIELD)
     lines = text.rstrip("\n").split("\n") if text.strip() else []
     head = next((i for i, ln in enumerate(lines) if ln.strip().lower() == "## pending"), None)
     if head is None:
@@ -190,7 +242,7 @@ def add_item(text: str, item_text: object, by: str, why: object = "", notes: obj
     last = end
     while last > head + 1 and not lines[last - 1].strip():
         last -= 1
-    block = _block(0, item_text, why, notes, by)
+    block = _hard_breaks(_block("0", item_text, why, notes) + ([f"  **By:** {by}"] if by else []))
     lines[last:end] = ["", *block, ""] if end < len(lines) else ["", *block]
     out = "\n".join(lines) + "\n"
     new = next(it for it in parse(out) if it.line == last + 1)
@@ -200,29 +252,21 @@ def add_item(text: str, item_text: object, by: str, why: object = "", notes: obj
 def edit_item(text: str, item_id: str, expected_text: str, expected_state: int,
               new_text: object, why: object, notes: object) -> Tuple[str, str]:
     """(the file with one item's text, Why and Notes replaced, the item's new id). The caller
-    names the text and state it saw; anything else is stale. An empty Why or Notes removes
-    that line. By and any other continuation lines stay as they are."""
-    new_text = one_line(new_text, "text", MAX_TEXT, required=True)
-    why = one_line(why, "why", MAX_FIELD)
-    notes = one_line(notes, "notes", MAX_FIELD)
+    names the text (its first line) and state it saw; anything else is stale. An empty Why
+    or Notes removes it. By and any other continuation lines stay as they are."""
+    new_text = multi_line(new_text, "text", MAX_TEXT, required=True)
+    why = multi_line(why, "why", MAX_FIELD)
+    notes = multi_line(notes, "notes", MAX_FIELD)
     item = _find(text, item_id)
     if item.text != expected_text or item.state != expected_state:
         raise TodoError("that todo has changed since you opened it; reload and try again")
     lines = text.split("\n")
     m = ITEM.match(lines[item.line])
     tag = m.group(1)
-    def replaced(ln: str) -> bool:
-        f = FIELD.match(ln)
-        return bool(f) and f.group(1) in ("Why", "Notes")
-    rest = [ln.rstrip() for ln in lines[item.line + 1:item.end] if not replaced(ln)]
-    block = [f"- [{tag}] {new_text}"]
-    if why:
-        block.append(f"  **Why:** {why}")
-    if notes:
-        block.append(f"  **Notes:** {notes}")
-    block += rest
-    block = [ln + "  " for ln in block[:-1]] + block[-1:]
-    lines[item.line:item.end] = block
+    old = lines[item.line + 1:item.end]
+    _, owned = _fields(old)
+    rest = [ln for ln, mine in zip(old, owned) if not mine]
+    lines[item.line:item.end] = _hard_breaks(_block(tag, new_text, why, notes) + rest)
     out = "\n".join(lines)
     new = next(it for it in parse(out) if it.line == item.line)
     return out, new.id

@@ -841,10 +841,24 @@ continuation (`**Why:**`, `**Notes:**`, `**By:**`), where N is the state:
 | 0 | not ready | written by you, an agent or ai.Bix |
 | 1 | ready to start | you, on the board |
 | 2 | in progress | the tick or Start now, when the project agent starts the item |
-| 3 | done | the tick, when the item's PR merges |
+| 3 | done | the tick, when the item's PR merges; you, with Mark complete |
+| 4 | dismissed | you, with Dismiss (kept in the file, not deleted) |
 
 Allowed moves: 0→1 (mark ready), 1→0 (not ready after all), 1→2 (start), 2→1 (release),
-2→3 (merged). The legacy checkboxes read as `[ ]` = 0 and `[x]` = 3, and an item is
+2→3 (merged), 0/1→3 (Mark complete on the board; 2→3 too), 0/1/2→4 (Dismiss), 4→0
+(Restore). Done is final. The tick and Start now take only state-1 items and close only
+state-2 ones, so a dismissed item is never started.
+
+**Multi-line items** (2026-12-03). Text, Why and Notes may span lines. The item line holds
+the text's first line, and the id hashes only that line. The text's later lines follow
+directly under the item, Why's and Notes' later lines under their field line; each is
+indented four spaces, and a blank line inside a field is two spaces, so the block never
+ends early. Items, headings and fields are recognised only at column 0 (fields at one to
+three spaces), so a typed line like `- [1] x`, `## Done` or `Why:` stays text. Writers
+normalise any line break to `\n` and strip trailing whitespace, then add the markdown hard
+break (two trailing spaces) to every line of the block but the last. Older free-form lines
+under an item, indented two spaces, belong to no field: the board doesn't show them and an
+edit keeps them. Limits: text 4000 characters, Why and Notes 10000 each. The legacy checkboxes read as `[ ]` = 0 and `[x]` = 3, and an item is
 rewritten to the integer form only when its state changes. No item was migrated: none was
 at 1 or 2 when the states were renamed (2026-12-03).
 
@@ -862,13 +876,18 @@ the directory because an atomic replace gives the file a new inode.
 
 **The board's Todos view.** One list of every item across the project files, pending
 (0–2) by default, each with its source (the project file), author and state, the state
-drawn as a shape (dashed ring, play triangle, half-filled ring, tick) as well as a word.
-Filters: project, author (Matt, agents, ai.Bix) and state. An item opens in the viewport
-with its Why and Notes and the actions its state allows: Mark ready and Edit (0); Start
-now, Not ready and Edit (1); Release and Edit (2). New todo adds one at state 0, By Matt.
-The broker actions: `todo_add` (project, text, why?, notes?), `todo_edit` (project, todoId,
-expected state, expectedText; text, why, notes; an empty Why or Notes removes it) and
-`todo_set` (project, todoId, expected, to). Each commits the file like the tick does; the
+drawn as a shape (dashed ring, play triangle, half-filled ring, tick, struck-through ring)
+as well as a word.
+Filters: project, author (Matt, agents, ai.Bix) and state (pending is 0–2; dismissed and
+done each have their own). The list is ordered by state (not ready, ready, in progress,
+dismissed, done), then project, then file order. An item opens in the viewport with its
+full text, Why and Notes (line breaks kept) and the actions its state allows: Mark ready
+(0); Start now and Not ready (1); Release (2); Edit, Mark complete and Dismiss (0–2, the
+last two after a confirm); Restore (4). Edit and New todo use multi-line fields. New todo
+adds one at state 0, By Matt. The broker actions: `todo_add` (project, text, why?, notes?),
+`todo_edit` (project, todoId, expected state, expectedText: the first line it saw; text,
+why, notes; an empty Why or Notes removes it) and `todo_set` (project, todoId, expected,
+to; Mark complete, Dismiss and Restore are moves). Each commits the file like the tick does; the
 commit message and the audit line never carry the todo's text.
 
 **Start now** (`todo_start`, a state-1 item) starts the project agent at once under the

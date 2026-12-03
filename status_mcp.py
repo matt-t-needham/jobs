@@ -109,7 +109,7 @@ ADD_TODO = {
         "type": "object",
         "properties": {
             "project": {"type": "string"},
-            "text": {"type": "string", "description": "The todo, in one line."},
+            "text": {"type": "string", "description": "The todo: a short first line (its title), then any detail on later lines."},
             "why": {"type": "string", "description": "Why it matters (optional)."},
             "notes": {"type": "string", "description": "Constraints or context (optional)."},
         },
