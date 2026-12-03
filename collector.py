@@ -980,13 +980,13 @@ class Collector:
                 by_job[t.job_id] = t
         claimed = set(drafts)  # session ids that history must not add again
         for job in self._jobs(warnings, seen):
-            claimed.add(job["sessionId"])
             t = by_job.get(job["id"]) or drafts.get(job["sessionId"])
             if t is None:
                 if job["updatedAt"] is None or now - job["updatedAt"] > RETENTION_MS:
-                    continue
+                    continue  # unclaimed: a transcript written since still comes in from history
                 t = drafts[job["sessionId"]] = _Draft(
                     id=job["sessionId"], cwd=job["cwd"], kind="bg", started_at=job["createdAt"])
+            claimed.add(job["sessionId"])
             prev_at = t.job_updated_at or 0
             if t.job is None or (job["updatedAt"] or 0) >= prev_at:
                 t.job, t.job_updated_at = job, job["updatedAt"]

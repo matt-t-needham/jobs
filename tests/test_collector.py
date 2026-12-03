@@ -183,6 +183,12 @@ def test_ended_terminal_sessions_listed_for_14_days_and_never_claude_p(env):
     assert snap["under"]["repo"] == "health"
 
 
+def test_job_dropped_for_age_does_not_hide_its_newer_transcript(env):
+    job(env, "j1", "s1", env["home"] / "apps", "done", updated_ms=NOW - collector.RETENTION_MS - MIN)
+    ended_transcript(env, "s1", "cli", MIN)
+    assert set(tasks(Collector(env["cfg"]).snapshot())) == {"s1"}
+
+
 def test_snapshot_never_carries_unlisted_fields(env):
     job(env, "j1", "s1", env["home"] / "apps", "blocked", needs="x")
     session(env, os.getpid(), "s2", env["home"] / "apps", messagingSocketPath="/tmp/sock")
