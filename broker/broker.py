@@ -588,8 +588,10 @@ def access_verifier(aud: str, team: str) -> Callable[[str], bool]:
             key = client.get_signing_key_from_jwt(token).key
             jwt.decode(token, key, algorithms=["RS256"], audience=aud, issuer=f"https://{team}",
                        options={"require": ["exp", "iat", "aud", "iss"]})
-        except jwt.PyJWKClientConnectionError as e:
-            log.error("Access signing keys fetch FAILED: %s", e)
+        except jwt.PyJWKClientError as e:
+            # The key lookup failed: Access unreachable, or no key matches the token.
+            # (PyJWT 2.7 on the host has no PyJWKClientConnectionError; this is its base.)
+            log.warning("Access signing key lookup FAILED: %s", e.__class__.__name__)
             return False
         except jwt.PyJWTError:
             return False
