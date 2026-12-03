@@ -218,7 +218,8 @@ class Broker:
 
     def _prs(self, _req: Dict[str, Any]) -> Dict[str, Any]:
         """Each configured repo's pull requests, from gh as matt. Cached for PR_CACHE_S.
-        A repo that fails shows its error next to its name."""
+        A repo that fails shows its error next to its name. `folder` is the project's
+        folder name (from projectDirs), or None."""
         now = time.time()
         repos = []
         for project, repo in sorted(self.cfg.repos.items()):
@@ -227,6 +228,9 @@ class Broker:
                 repos.append(cached[1])
                 continue
             entry = self._fetch_prs(project, repo)
+            # The folder lets the board join sessions (whose cwd names a folder) to this repo.
+            folder = self.cfg.project_dirs.get(project)
+            entry["folder"] = os.path.basename(os.path.normpath(folder)) if folder else None
             self.pr_cache[project] = (now, entry)
             repos.append(entry)
         return {"repos": repos}

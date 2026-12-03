@@ -23,14 +23,15 @@ bix-specific goes in code: it lives in `config/bix.json`, compose and the unit.
 
 | File | Does |
 |------|------|
-| `collector.py` | Stdlib only, Python 3.9 syntax, one file (`python3 -I` can't import siblings). Reads `sessions/`, `jobs/*/state.json`, the last 14 days of `cli` transcripts (ended sessions), transcript tails (`gitBranch`, `cost-state`, the viewport's goal/now/turns) and the hook spool; maps cwd → project; derives the status; writes `state.json` atomically and the per-task context slices (`contextDir`). Copies fields by name into `TASK_KEYS`, never whole records. Redaction for viewport text is `redact()` |
+| `collector.py` | Stdlib only, Python 3.9 syntax, one file (`python3 -I` can't import siblings). Reads `sessions/`, `jobs/*/state.json`, the last 14 days of `cli` transcripts (ended sessions), transcript tails (`gitBranch`, `cost-state`, the viewport's goal/now/turns) and the hook spool; maps cwd → project; derives the status; writes `state.json` atomically and the per-task context slices (`contextDir`, host only: summarize.py's input), with each slice's `contextHash` (`slice_hash`) and the task's `folder` in the snapshot. Copies fields by name into `TASK_KEYS`, never whole records. Redaction for viewport text is `redact()` |
 | `status_mcp.py` | The `jobs-status` MCP server (stdio, user level): `report_status` writes `cards/<sessionId>.json`; `add_todo` appends a state-0 item, By `agent:<project>/<session name>`, to `<todosDir>/<project>.md` and commits it (todosDir/todosRepo from `config/broker.json`). The session is the server's parent pid. Stdlib only, `python3 -I`; imports `broker/todos.py` from its own checkout, as tick.py does. Re-register after moving the checkout: `claude mcp add --scope user jobs-status -- python3 -I <path>/status_mcp.py` |
 | `broker/broker.py` | The broker (host, matt, `jobs-broker.service`): Jobs' only path for writing to the host. One unix socket (`broker.sock`), Access JWT checked on every action, a fixed action list (`Broker.ACTIONS`: `todos`, `todo_set`, `todo_add`, `todo_edit`, `todo_start`, `prs`), one audit line per action, never todo text. A new action needs a `_name(req)` handler, its name in `ACTIONS`, and its name and fields in web.py's `BROKER_ACTIONS`/`BROKER_FIELDS`. Design: DESIGN.md §9a. Config `config/broker.json` (empty `aud` = refuses to start) |
 | `broker/todos.py` | The todo files: parser (state, `By` author, Why/Notes), compare-and-set writers (`set_state`, `add_item`, `edit_item`), the todos-directory `flock` every writer holds (shared with ai.Bix), `commit_file`. Stdlib only. DESIGN.md §12 |
 | `broker/tick.py` | Nightly project tick (cron, every 10 min 22:00–04:50): once per usage window, starts agents on ready-to-start todos. `start_ready` is the one start path, shared with the broker's Start now (`todo_start`). Caches the window's reset in `~/jobs/broker/tick.json` and skips the `claude -p /usage` check until it passes. DESIGN.md §12 |
+| `broker/summarize.py` | Haiku summaries (cron, every 10 min): `claude -p --model haiku`, no tools/MCP/user settings/CLAUDE.md, on each context slice whose `slice_hash` changed (max 15 a run, oldest first), writing `~/jobs/summaries/<sessionId>.json`; then project roll-ups `project-<key>.json`. A failure is `ok: false`, the old text only as `lastGood`. DESIGN.md §9b |
 | `broker/probe.py` | Checks a running broker's front door: socket mode, refusal without a token, no other socket, no TCP listener. Run after `install-broker.sh` |
 | `hook.py` | Claude Code hook → one JSON file per event in the spool. Keeps event, session id, time, and for Notification its type and message only. Exit 1 on failure (non-blocking) |
-| `web.py` | FastAPI: `/` + `/static/app.{js,css}`, `/api/state`, `/api/tasks/<id>/context` (a listed task's turn slice), `/api/broker/<action>` (forwards to the broker), `/api/events` (SSE, full view on change, keepalive 15 s), `/healthz` (503 when the snapshot is older than `STALE_SECONDS`). Follows the snapshot file (`JOBS_SNAPSHOT`) or runs the collector in a thread (`JOBS_CONFIG`). Context slices come from `JOBS_CONTEXT` |
+| `web.py` | FastAPI: `/` + `/static/app.{js,css}`, `/api/state`, `/api/broker/<action>` (forwards to the broker), `/api/events` (SSE, full view on change, keepalive 15 s), `/healthz` (503 when the snapshot is older than `STALE_SECONDS`). Follows the snapshot file (`JOBS_SNAPSHOT`) or runs the collector in a thread (`JOBS_CONFIG`). Joins each task's summary (`JOBS_SUMMARIES`, `summary_view`) and PRs (broker `prs`, 60 s cache, head branch = session branch) and builds the project `cards` |
 | `auth.py` | Access JWT on every route but `/healthz`; unset `ACCESS_AUD` refuses all. `LOCAL_ONLY=1` (laptop) skips it and only accepts Host `localhost`/`127.0.0.1` |
 | `static/` | No build step. All server text goes in via `textContent` (a test checks there's no `innerHTML`) |
 | `systemd/jobs-collector.service` | The hardened host unit; see Gotchas |
@@ -57,11 +58,18 @@ bix-specific goes in code: it lives in `config/bix.json`, compose and the unit.
 - **Session `status` lags.** On 2.1.327 a session can say `idle` mid-turn, so
   an `idle` session whose transcript was written >10 s after its status change
   counts as working. Hooks give a better signal once installed.
-- **Context slices are the only transcript text on the web.** Written only when a
-  transcript changes, deleted when a task leaves the snapshot, and served only for
-  listed ids. The collector's `contextDir` and the container's `JOBS_CONTEXT` mount
-  both need `sudo bash install-host.sh` (creates `~/jobs/context`) before the
-  compose `jobs` service can start with the mount.
+- **No transcript text reaches the web.** Context slices (`~/jobs/context`) stay on the
+  host as summarize.py's input; the container gets only the summaries, read-only
+  (`~/jobs/summaries` → `JOBS_SUMMARIES`). Create it before the compose `jobs` service
+  starts with the mount: `mkdir -m 700 -p ~/jobs/summaries` (summarize.py also makes it).
+- **Summaries run from matt's crontab**, not the broker unit:
+  `*/10 * * * * cd /home/matt/apps/jobs && python3 -I broker/summarize.py --config config/broker.json >> /home/matt/jobs/broker/summarize.log 2>&1`.
+  A trial: add `--limit 1`.
+- **Summary text stays out of logs.** summarize.py logs session id prefixes, ok/`FAILED`,
+  durations and counts; on failure only the CLI's stderr line, never stdout (model text).
+- **An old summary is never shown as current.** Current means good *and* `sourceHash` ==
+  the task's `contextHash`; failed shows the error, with the old text only as `lastGood`
+  under an "out of date" label.
 - **The broker's directory is never mounted.** `~/jobs/broker/` holds the audit log
   beside the socket. A container gets `broker.sock` alone, bind-mounted as a file, and
   `JOBS_BROKER_SOCKET` points at it.

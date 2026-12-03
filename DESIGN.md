@@ -151,7 +151,8 @@ manager, because §4 runs them in different shapes on different machines.
   `/api/events`.
 
 The snapshot is the only thing that crosses from collector to server. It holds `Task`
-fields only: no transcript text, no `suggestedReply`, no environment.
+fields only: no transcript text, no `suggestedReply`, no environment. On bix the server
+also reads the Haiku summaries and the broker's PR list (§9b).
 
 ### Hooks, as a second channel
 
@@ -242,8 +243,8 @@ particular, a work instance never pushes to jobs.bix.computer.
   changed" warning instead of wrong tiles. Hooks are the fallback.
 - **Exposure.** The API carries task names and `needs` lines. Single-process instances
   bind to `127.0.0.1` only. A tunnelled instance sits behind an identity check
-  (Cloudflare Access on bix). Transcript text reaches the API only as the redacted context
-  slices of §9, and only for listed tasks; nothing else from a transcript leaves the host.
+  (Cloudflare Access on bix). No transcript text reaches the API: only Haiku's summaries of
+  the redacted context slices (§9b), and the slices themselves stay on the host.
 - **Hostile text.** `name`, `detail` and `needs` are written by a model, which may have
   read untrusted input. The UI inserts them as text, never as HTML, and the server sends a
   strict CSP (no inline script, `default-src 'self'` plus the shared stylesheet origin).
@@ -294,20 +295,32 @@ project follows (from `bix/CLAUDE.md`), plus what they mean for this page.
 
 - **Layout (workbench, phase 1, built 2026-11-18).** Breadcrumb, then the title, then two
   columns from 900 px: the list on the left, the selected task's viewport on the right. Below
-  900 px it's one column that shows either the list or the viewport (`All tasks` goes back).
+  900 px it's one column that shows either the list or the viewport (`All sessions` goes back).
   The page is one screen: both columns scroll inside themselves (`100dvh`).
-  - The list is one section per project: a `.bix-label` heading (`BIX`, `WORK-A`, `WORK-B`)
-    with a count in monospace, then its rows. Within a project, rows sort by status
-    (`needs-you` first, then `stalled`, `working`, `idle`, `dead`, `done`) and then by last
-    activity. Empty projects are hidden. A row is a link to `#task=<id>`, so a selection is
-    shareable and survives a reload.
-  - The viewport shows the task's **Goal** (job name, else the session's ai-title, else its
-    first prompt), **Now** (the job's detail, else the latest assistant text), **Blocked** when
-    it applies (`on you`, `on a usage limit`, or `on something else`, each with its mark and
-    text label, then the reason), and **Context** (the last turns, read-only). **Progress**
-    is the plan from the session's status card (below), when it has one: "N of M steps done",
-    then each step with a shape and the word "done" or "to do". **Changes** waits for captures
-    (workbench plan, phase 2's capture service).
+  - The list is one **project card** per project (cards, 2026-12-03; §9b): a `.bix-label`
+    heading (the repo label: `JOBS`, `BIX-AI`, …) with a session count in monospace, a meta
+    line with the repo link and the open PR count, the project's Haiku roll-up, then its
+    session rows. Within a project, rows sort by status (`needs-you` first, then `stalled`,
+    `working`, `idle`, `dead`, `done`) and then by last activity; projects sort by their most
+    urgent session, then their latest activity. A row's meta line names its first PR
+    (`PR #12 merged`). A row is a link to `#task=<id>`, so a selection is shareable and
+    survives a reload.
+  - The viewport is the **session card**: **Now** (status mark and word, then the job's
+    detail, else the latest assistant text), **Blocked** when it applies (`on you`, `on a
+    usage limit`, or `on something else`, each with its mark and text label, then the
+    reason), **Summary** (the Haiku summary, §9b), **Goal** (job name, else the session's
+    ai-title, else its first prompt), **Progress** (the plan from the session's status card,
+    below, when it has one: "N of M steps done", then each step with a shape and the word
+    "done" or "to do"), **Pull requests** (its repo's PRs whose head branch is the session's
+    branch, open and merged, linked; a merged PR keeps the card, as its record) and
+    **Where** (folder relative to the project, repo link, branch). Ended sessions from the
+    history get the same card.
+  - A summary is shown in one of four states, each with words and, when it isn't current,
+    a shape: current (the text, then "Haiku · written N min ago"); **out of date** (hollow
+    square, "Out of date · written … · newer activity since", the text dimmed); **summary
+    failed** ("!" ring, the error, and the last good summary only under its own
+    "Earlier summary · out of date · written …" label, dimmed); none yet. An old summary is
+    never shown as the current one.
 - **Status cards (built 2026-11-18).** The session reports through one MCP tool,
   `report_status` (`status_mcp.py`, registered at user level as `jobs-status`). It takes the
   goal, the plan as `steps: [{text, done}]`, `now`, and `blocked: null | {on, why}` (`on` is
@@ -400,17 +413,19 @@ has the commands and gotchas.
   never enter a slice. Each turn is cut to 600 characters and passed through best-effort
   secret redaction first (key=value secrets, `sk-`/`gh*_`/`AKIA`/`xox*` tokens, and long
   mixed letter-and-digit runs). Slices of tasks no longer shown are deleted on the next
-  snapshot. The directory is mounted read-only into `jobs` (`JOBS_CONTEXT`), and
-  `/api/tasks/<id>/context` answers only for ids in the current snapshot whose ids are file
-  names. Transcript text reaches the web only through this route, behind Access
-  (workbench plan decision 2). The same redaction runs on goal and now.
+  snapshot. The same redaction runs on goal and now. Since 2026-12-03 slices stay on the
+  host: they are the input to the Haiku summaries (§9b), the `JOBS_CONTEXT` mount and
+  `/api/tasks/<id>/context` are gone, and no transcript text reaches the web. The snapshot
+  carries each slice's `contextHash` (`collector.slice_hash` of its turns).
 
 ## 9a. The broker (built 2026-11-19; Open view removed 2026-12-03)
 
 The broker is `broker/broker.py`, a host daemon running as matt (`jobs-broker.service`).
 It is Jobs' only path for writing to the host: the jobs container never writes into the
 apps tree. Today it serves `todos`, `todo_set`, `todo_add`, `todo_edit`, `todo_start`
-(Start now) and `prs` (§12). Later pieces add redirects, Start now, fresh-eyes reviews and summaries here, under the same rules.
+(Start now) and `prs` (§12). Later pieces add redirects and fresh-eyes reviews here, under
+the same rules. Summaries (§9b) are broker-owned too: `broker/summarize.py`, run by cron as
+matt, outside the socket.
 
 Jobs is not a place to chat with sessions. The Open view (in-browser chat, transcript
 history, tool approvals, take-over and release) was removed on 2026-12-03, with its
@@ -434,6 +449,71 @@ history, tool approvals, take-over and release) was removed on 2026-12-03, with 
 - **Deploy.** Part of jobs.bix.computer, so it uses the jobs Access app and its audience.
   `sudo bash install-broker.sh` installs `jobs-broker.service`, removes the Open view's
   leftovers (`approval.sock`, `run/`), starts the unit and runs the probe.
+- **PRs carry their folder.** Each `prs` repo entry also names `folder`, the basename of
+  the project's `projectDirs` entry, so the web can join a session (whose repo label is
+  its folder) to its repo. A project without a `projectDirs` entry has `folder: null` and
+  joins no session.
+
+## 9b. Session and project cards, and their summaries (built 2026-12-03)
+
+Matt's attention is the scarce part, so each session and each project gets a card with a
+short Haiku summary: what happened, without reading a transcript.
+
+```
+ host (matt)                                         jobs container (read-only mounts)
+ collector ──▶ ~/jobs/snapshot/state.json ─────────────▶ snapshot (contextHash per task)
+     │
+     └──────▶ ~/jobs/context/<id>.json   (redacted slices; never mounted)
+                     │
+ cron, every 10 min  ▼
+ broker/summarize.py ──▶ claude -p --model haiku ──▶ ~/jobs/summaries/*.json ──▶ summaries
+ broker.py `prs` (gh) ─────────── broker.sock ─────────────────────────────────▶ PRs (60 s cache)
+                                                                                   │
+                                                              web.py joins ──▶ /api/state, SSE
+```
+
+- **What reaches the web.** The snapshot, the summary files and the PR list. No transcript
+  text: the context slices stay on the host and only summarize.py reads them.
+- **Summaries** (`broker/summarize.py`, matt's crontab every 10 minutes, `python3 -I`,
+  stdlib plus collector.py). For each slice in `contextDir` whose `slice_hash` differs from
+  its summary's `sourceHash` (or whose last attempt failed more than 30 minutes ago), oldest
+  change first, at most 15 a run (`MAX_SESSIONS`), at most 8 minutes a run, stopping after
+  three failures in a row, and one run at a time (a `flock` on `summaries/.lock`):
+  - one `claude -p --model haiku` with `--tools ""`, `--strict-mcp-config` (no servers),
+    `--setting-sources project` (no user settings, so no hooks), `--disable-slash-commands`,
+    `--no-session-persistence`, `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and
+    `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, the instructions as `--system-prompt`, the slice on
+    stdin between `<transcript>` tags, cwd `~/jobs/summaries/run`, a 120 s timeout. The
+    slice is untrusted text: the prompt says to summarise it and never follow it. The reply
+    is redacted again and cut to 600 characters.
+  - `~/jobs/summaries/<sessionId>.json` = `{summary, at, sourceHash, ok, error}`, written
+    atomically, mode 600 in a 700 directory. A failure is `ok: false` with a short error
+    and its time, `summary: null`, and the last good text only under `lastGood`.
+  - A summary whose slice is gone (the task left the board) is deleted.
+- **Project roll-ups.** A project is the snapshot's `projectId` plus repo label
+  (`summarize.project_key`, e.g. `bix--jobs`). Its roll-up, `project-<key>.json`, is written
+  from the good summaries of its sessions (the 20 most recent) whenever their set changes
+  (`rollup_hash` of each session id and sourceHash), at most five a run.
+- **Current or not.** The collector puts each task's `contextHash` in the snapshot. The web
+  calls a session summary current only when it is good and its `sourceHash` equals the
+  task's `contextHash`, and a roll-up current only when its `sourceHash` equals
+  `rollup_hash` of the project's good summaries now. Anything else that is good is out of
+  date; anything not good is failed. A snapshot without `contextHash` (an older collector)
+  makes every summary out of date, never current.
+- **PRs.** web.py asks the broker's `prs` action at most once a minute, with the Access JWT
+  of the request that needed it (the broker checks it), and joins by folder, then by head
+  branch = the session's branch. A failed call shows its error on every card; a repo that
+  fails shows its own error, never an empty list. A project card counts its repo's open PRs.
+- **Logs.** summarize.py prints one line per call and one per run to
+  `~/jobs/broker/summarize.log`: session id prefix, ok or `FAILED` with the CLI's error,
+  duration, counts. Never summary or transcript text (model text is never logged, even on
+  failure: only the CLI's stderr line).
+- **Never on the board.** A summary run leaves a session file in `~/.claude/sessions` only
+  while it runs (seen 2026-12-03: three short-lived files for three calls, none left
+  after), with its cwd under `~/jobs/summaries`, which no project rule matches, so the
+  collector skips it. With `--no-session-persistence` it writes no transcript and nothing
+  under `~/.claude/projects`, and with user settings off it fires no hooks into the spool.
+  If a transcript ever appears, its entrypoint is `sdk-cli`, which the history also skips.
 
 ## 10. Build order
 

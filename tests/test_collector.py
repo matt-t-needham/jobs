@@ -76,6 +76,7 @@ def test_live_session_maps_to_project_and_repo(env):
     t = tasks(Collector(env["cfg"]).snapshot())["s1"]
     assert t["projectId"] == "bix"
     assert t["repo"] == "health"
+    assert t["folder"] == "health/relay"
     assert t["status"] == "working"
     assert t["alive"] is True
     assert t["machineId"] == "m1"
@@ -474,6 +475,8 @@ def test_viewport_text_is_redacted_and_tool_calls_stay_out(env):
     turns = json.loads((ctx / "s1.json").read_text())["turns"]
     assert [t["role"] for t in turns] == ["user", "assistant"]
     assert turns[0]["text"] == "set OPENAI_API_KEY=[redacted] and deploy"
+    # What summaries are compared against: the hash of exactly the turns written.
+    assert tasks(snap)["s1"]["contextHash"] == collector.slice_hash(turns)
 
 
 def test_context_slice_is_pruned_when_the_task_goes(env):
