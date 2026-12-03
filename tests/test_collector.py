@@ -516,3 +516,43 @@ def test_context_slice_refuses_a_session_id_that_is_not_a_file_name(env):
     transcript(env, cwd, "../escape", [user("hi"), asst("hello")])
     assert "../escape" in tasks(Collector(cfg).snapshot())
     assert list(ctx.iterdir()) == []
+
+
+# ---------------------------------------------------------------- PRs a session opened
+
+def bash(tid, command):
+    return {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": command}}]}}
+
+
+def result(tid, text):
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": tid, "content": [{"type": "text", "text": text}]}]}}
+
+
+def test_a_pr_opened_by_a_subagent_attaches_to_its_parent_session(env):
+    cwd = env["home"] / "apps" / "health"
+    session(env, os.getpid(), "s1", cwd)
+    main = transcript(env, cwd, "s1", [user("ship it")])
+    sub = main.with_suffix("") / "subagents" / "agent-a1.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text(json.dumps(bash("t1", "git push -u origin x && gh pr create --title 'Fix'")) + "\n")
+    c = Collector(env["cfg"])
+    assert tasks(c.snapshot())["s1"]["prUrls"] == []        # no result yet
+    with sub.open("a") as f:                                  # the result arrives in a later read
+        f.write(json.dumps(result("t1", "remote: Create a pull request…\nhttps://github.com/o/jobs/pull/12\n")) + "\n")
+    assert tasks(c.snapshot())["s1"]["prUrls"] == ["https://github.com/o/jobs/pull/12"]
+
+
+def test_a_pr_url_anywhere_but_a_gh_pr_create_result_does_not_attach(env):
+    cwd = env["home"] / "apps" / "health"
+    session(env, os.getpid(), "s1", cwd)
+    url = "https://github.com/o/jobs/pull/"
+    transcript(env, cwd, "s1", [
+        user(f"review {url}1 please"),
+        asst(f"I'll run gh pr create; the old one was {url}2"),
+        bash("t1", "gh pr view 3"), result("t1", f"{url}3"),
+        bash("t2", "echo gh pr list"), result("t2", f"{url}4"),
+        result("t9", f"{url}5"),                                   # no matching call
+    ])
+    assert tasks(Collector(env["cfg"]).snapshot())["s1"]["prUrls"] == []

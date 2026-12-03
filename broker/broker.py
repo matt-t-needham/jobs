@@ -71,6 +71,8 @@ class Settings:
     cards_dir: Path = field(default_factory=lambda: Path(os.path.expanduser("~/jobs/cards")))
     projects_dir: Path = field(default_factory=lambda: Path(os.path.expanduser("~/.claude/projects")))
     reviews_dir: Path = field(default_factory=REVIEWS.default_dir)
+    # The collector's snapshot: which PRs each session opened (`prUrls`).
+    snapshot_file: Optional[Path] = None
 
 
 class Broker:
@@ -85,8 +87,9 @@ class Broker:
         # Start now's usage check: the tick's own (`claude -p /usage`), unless a test passes one.
         self.usage = usage or (lambda: TICK.read_usage(cfg.claude_bin))
         self.pr_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-        # What a review runs; the launch check swaps in a cheap stand-in.
+        # What a review runs, and where; the launch check swaps in cheap stand-ins.
         self.review_command: Callable[[str], List[str]] = lambda url: REVIEWS.command(cfg.claude_bin, url)
+        self.review_checkout: Callable[[Path, str, Path, int], Path] = REVIEWS.checkout
 
     def dispatch(self, req: Dict[str, Any]) -> Dict[str, Any]:
         """One request: check the Access token, run the action, audit the outcome.
@@ -277,12 +280,18 @@ class Broker:
     # Fresh-eyes reviews (DESIGN.md §9e) ----------------------------------------
 
     def _review(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        """Start a fresh-eyes review of the session's open PR. The click is Matt's go-ahead,
-        but nothing the page says is trusted: the card's flag, the worktree, the PR, once per
-        PR and the usage limits are all checked here."""
+        """Start a fresh-eyes review of one of the session's open PRs (`pr`: owner/repo#n).
+        The click is Matt's go-ahead, but nothing the page says is trusted: the card's flag,
+        that the PR is the session's, that it's open, once per PR and the usage limits are
+        all checked here. The review runs in a checkout of its own (DESIGN.md §9e)."""
         sid = req.get("sessionId")
         if not isinstance(sid, str):   # dispatch already refused a non-UUID
             raise BrokerError("sessionId is needed", 400)
+        m = REVIEWS.PR_KEY.fullmatch(req.get("pr") or "") if isinstance(req.get("pr"), str) else None
+        if m is None:
+            raise BrokerError("pr must be owner/repo#number", 400)
+        owner, repo, number = m.group(1), m.group(2), int(m.group(3))
+        key = f"{owner}/{repo}#{number}"
         try:
             card = json.loads((self.cfg.cards_dir / f"{sid}.json").read_bytes())
         except FileNotFoundError:
@@ -291,67 +300,137 @@ class Broker:
             raise BrokerError(f"the session's status card is unreadable ({e.__class__.__name__})", 500)
         if not (isinstance(card, dict) and card.get("readyForReview") is True):
             raise BrokerError("not started: the session hasn't said its work is ready for review", 409)
-        try:
-            cwd, branch = REVIEWS.session_place(self.cfg.projects_dir, sid)
-        except OSError as e:
-            raise BrokerError(f"the session's transcript is unreadable: {e.strerror}", 500)
-        if cwd is None or not os.path.isdir(cwd):
-            raise BrokerError("not started: the session's folder is gone", 409)
-        if branch is None:
-            raise BrokerError("not started: the session isn't on a branch", 409)
-        url = self._open_pr(Path(cwd), branch)
-        key = REVIEWS.key_of(url)
-        if key is None:
-            raise BrokerError("not started: gh gave a PR link that isn't GitHub's", 502)
+        self._check_sessions_pr(sid, key)
+        url = self._open_pr_url(owner, repo, number)
+        local = self._local_dir(owner, repo)
+        self._check_not_reviewed(key)
         self._usage_gate("not started")
-        with REVIEWS.locked(self.cfg.reviews_dir):
+        now = int(time.time() * 1000)
+        try:
+            src = self.review_checkout(self.cfg.reviews_dir, key, local, now)
+        except REVIEWS.ReviewError as e:
+            raise BrokerError(f"not started: the PR's checkout failed: {e}", 502)
+        try:
+            with REVIEWS.locked(self.cfg.reviews_dir):
+                # Again under the lock: another click may have started one during the checkout.
+                self._check_not_reviewed(key, locked=True)
+                rec = {"key": key, "url": url, "sessionId": sid, "state": REVIEWS.RUNNING,
+                       "startedAt": now, "finishedAt": None, "checkout": str(src),
+                       "pid": None, "pidStart": None, "findings": None, "error": None}
+                # The record goes down before the launch, so a second click finds it.
+                REVIEWS.write(self.cfg.reviews_dir, rec)
+                try:
+                    rec = REVIEWS.start(self.cfg.reviews_dir, rec, src, self.review_command(url))
+                except OSError as e:
+                    why = f"the review could not start: {e.strerror or e.__class__.__name__}"
+                    REVIEWS.write(self.cfg.reviews_dir, dict(
+                        rec, state=REVIEWS.FAILED, finishedAt=int(time.time() * 1000), error=why))
+                    raise BrokerError(why, 500)
+        except BaseException:
+            # Nothing runs in it: a refusal or a failed launch takes the checkout away again.
             try:
-                old = REVIEWS.read(self.cfg.reviews_dir, key)
-            except (OSError, ValueError) as e:
-                raise BrokerError(f"not started: this PR's review record is unreadable ({e.__class__.__name__})", 500)
-            if old is not None:
-                old = REVIEWS.finalise(self.cfg.reviews_dir, old)
-                if old["state"] == REVIEWS.RUNNING:
-                    raise BrokerError("not started: a review of this PR is already running", 409)
-                if old["state"] == REVIEWS.DONE:
-                    raise BrokerError("not started: this PR has been reviewed (once per PR)", 409)
-            now = int(time.time() * 1000)
-            rec = {"key": key, "url": url, "sessionId": sid, "branch": branch,
-                   "state": REVIEWS.RUNNING, "startedAt": now, "finishedAt": None,
-                   "pid": None, "pidStart": None, "findings": None, "error": None}
-            # The record goes down before the launch, so a second click finds it.
-            REVIEWS.write(self.cfg.reviews_dir, rec)
-            try:
-                rec = REVIEWS.start(self.cfg.reviews_dir, rec, Path(cwd), self.review_command(url))
+                REVIEWS.remove_checkout(self.cfg.reviews_dir, str(src))
             except OSError as e:
-                REVIEWS.write(self.cfg.reviews_dir, dict(
-                    rec, state=REVIEWS.FAILED, finishedAt=int(time.time() * 1000),
-                    error=f"the review could not start: {e.strerror or e.__class__.__name__}"))
-                raise BrokerError(f"the review could not start: {e.strerror or e.__class__.__name__}", 500)
+                log.warning("review checkout removal FAILED for %s: %s", key, e.strerror)
+            raise
         log.info("review started for %s (session %s, pid %s)", key, sid[:8], rec["pid"])
         return {"review": REVIEWS.view(rec)}
 
-    def _open_pr(self, worktree: Path, branch: str) -> str:
-        """The URL of the one open PR whose head is `branch`, from gh in the worktree."""
-        cmd = ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number,url"]
+    def _check_not_reviewed(self, key: str, locked: bool = False) -> None:
+        """Once per PR: a running or done review refuses another; a failed one may run again."""
+        if not locked:
+            with REVIEWS.locked(self.cfg.reviews_dir):
+                return self._check_not_reviewed(key, locked=True)
         try:
-            out = subprocess.run(cmd, cwd=worktree, capture_output=True, text=True, timeout=30)
+            old = REVIEWS.read(self.cfg.reviews_dir, key)
+        except (OSError, ValueError) as e:
+            raise BrokerError(f"not started: this PR's review record is unreadable ({e.__class__.__name__})", 500)
+        if old is not None:
+            old = REVIEWS.finalise(self.cfg.reviews_dir, old)
+            if old["state"] == REVIEWS.RUNNING:
+                raise BrokerError("not started: a review of this PR is already running", 409)
+            if old["state"] == REVIEWS.DONE:
+                raise BrokerError("not started: this PR has been reviewed (once per PR)", 409)
+
+    def _check_sessions_pr(self, sid: str, key: str) -> None:
+        """The PR must be one of the session's, derived here as the board derives it: a PR it
+        or one of its subagents opened (the collector's snapshot, `prUrls`), or an open PR
+        whose head is the branch its transcript last named (gh, in its folder)."""
+        if key.lower() in (k.lower() for k in self._snapshot_pr_keys(sid)):
+            return
+        why = ""
+        try:
+            cwd, branch = REVIEWS.session_place(self.cfg.projects_dir, sid)
+        except OSError as e:
+            cwd, branch, why = None, None, f" (its transcript is unreadable: {e.strerror})"
+        if cwd is not None and os.path.isdir(cwd) and branch is not None:
+            try:
+                if key.lower() in (k.lower() for k in self._branch_pr_keys(Path(cwd), branch)):
+                    return
+            except BrokerError as e:
+                why = f" ({e})"
+        raise BrokerError(f"not started: {key} isn't one of this session's PRs{why}", 409)
+
+    def _snapshot_pr_keys(self, sid: str) -> List[str]:
+        if self.cfg.snapshot_file is None:
+            return []
+        try:
+            snap = json.loads(self.cfg.snapshot_file.read_bytes())
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as e:
+            raise BrokerError(f"the snapshot is unreadable ({e.__class__.__name__})", 500)
+        tasks = snap.get("tasks") if isinstance(snap, dict) else None
+        for t in tasks if isinstance(tasks, list) else []:
+            if isinstance(t, dict) and t.get("id") == sid and isinstance(t.get("prUrls"), list):
+                return [k for k in (REVIEWS.key_of(u) for u in t["prUrls"] if isinstance(u, str)) if k]
+        return []
+
+    def _branch_pr_keys(self, folder: Path, branch: str) -> List[str]:
+        """The open PRs whose head is `branch`, from gh in the session's folder."""
+        out = self._gh(["pr", "list", "--head", branch, "--state", "open", "--json", "number,url"], cwd=folder)
+        rows = out if isinstance(out, list) else []
+        return [k for k in (REVIEWS.key_of(r["url"]) for r in rows
+                            if isinstance(r, dict) and isinstance(r.get("url"), str)) if k]
+
+    def _open_pr_url(self, owner: str, repo: str, number: int) -> str:
+        """The PR's URL, from GitHub, refusing unless it's open."""
+        out = self._gh(["pr", "view", str(number), "--repo", f"{owner}/{repo}", "--json", "state,url"])
+        url = out.get("url") if isinstance(out, dict) else None
+        if not isinstance(url, str) or REVIEWS.key_of(url) is None:
+            raise BrokerError("not started: gh gave a PR link that isn't GitHub's", 502)
+        state = out.get("state")
+        if state != "OPEN":
+            raise BrokerError(f"not started: the PR is {str(state).lower()}, not open", 409)
+        return url
+
+    def _local_dir(self, owner: str, repo: str) -> Path:
+        """The project folder of a configured repo (repos + projectDirs): the checkout is
+        cloned from it."""
+        want = f"{owner}/{repo}".lower()
+        for project, r in self.cfg.repos.items():
+            folder = self.cfg.project_dirs.get(project)
+            if r.lower() == want and folder:
+                path = Path(os.path.expanduser(folder))
+                if path.is_dir():
+                    return path
+                raise BrokerError(f"not started: {owner}/{repo}'s project folder is missing", 409)
+        raise BrokerError(f"not started: no project folder is configured for {owner}/{repo} "
+                          "(the broker's repos and projectDirs)", 409)
+
+    def _gh(self, args: List[str], cwd: Optional[Path] = None) -> Any:
+        """One gh call's JSON output; a failure is a refusal with gh's first line."""
+        try:
+            out = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise BrokerError(f"not started: gh could not run ({e.__class__.__name__})", 502)
         if out.returncode != 0:
             first = (out.stderr.strip().splitlines() or ["gh failed"])[0]
             raise BrokerError(f"not started: gh failed: {first[:200]}", 502)
         try:
-            rows = json.loads(out.stdout or "[]")
+            return json.loads(out.stdout or "null")
         except ValueError:
             raise BrokerError("not started: gh returned something unreadable", 502)
-        urls = [r["url"] for r in rows if isinstance(r, dict) and isinstance(r.get("url"), str)] \
-            if isinstance(rows, list) else []
-        if not urls:
-            raise BrokerError(f"not started: no open PR from {branch}", 409)
-        if len(urls) > 1:
-            raise BrokerError(f"not started: {len(urls)} open PRs from {branch}; which one is unclear", 409)
-        return urls[0]
 
     def _reviews(self, req: Dict[str, Any]) -> Dict[str, Any]:
         """The review records of the named PRs (`owner/repo#n`), each finalised first if its
@@ -495,6 +574,7 @@ def load_settings(raw: Dict[str, Any]) -> Settings:
         claude_bin=os.path.expanduser(raw.get("claudeBin", "~/.local/bin/claude")),
         cards_dir=Path(os.path.expanduser(raw.get("cardsDir", "~/jobs/cards"))),
         reviews_dir=Path(os.path.expanduser(raw.get("reviewsDir", "~/jobs/reviews"))),
+        snapshot_file=Path(os.path.expanduser(raw["snapshotFile"])) if raw.get("snapshotFile") else None,
     )
 
 

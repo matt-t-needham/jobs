@@ -160,7 +160,11 @@ def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(local, monke
     store.set(snap(tasks=[task(id="s1", repo="jobs", branch="p4-cards"),
                           task(id="s2", repo="jobs", branch=None),
                           task(id="s3", repo="materialious", branch="p4-cards"),
-                          task(id="s4", repo="health", branch="p4-cards")]))
+                          task(id="s4", repo="health", branch="p4-cards"),
+                          # Opened by its subagents: one PR in a listed repo, one in no listed repo.
+                          task(id="s5", repo=None, branch="main",
+                               prUrls=["https://github.com/o/bix-infra/pull/9",
+                                       "https://github.com/o/elsewhere/pull/3"])]))
     body = client(store).get("/api/state", headers={"cf-access-jwt-assertion": "visitor-jwt"}).json()
     got = {t["id"]: t["prs"] for t in body["tasks"]}
     assert [p["number"] for p in got["s1"]["items"]] == [1]       # merged stays; not bix-infra's #9
@@ -168,6 +172,10 @@ def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(local, monke
     assert got["s2"]["items"] == []                                # no branch, no PRs
     assert got["s3"]["error"] == "HTTP 401" and got["s3"]["items"] == []
     assert got["s4"] is None                                       # no repo for this folder
+    # Joined to the list by repo + number for state; a URL the list lacks is kept, state unknown.
+    assert [(p["repo"], p["number"], p["state"]) for p in got["s5"]["items"]] == [
+        ("o/elsewhere", 3, None), ("o/bix-infra", 9, "OPEN")]
+    assert got["s5"]["items"][0]["url"] == "https://github.com/o/elsewhere/pull/3"
     cards = {c["name"]: c for c in body["cards"]}
     assert cards["jobs"]["openPrs"] == 1 and cards["jobs"]["sessions"] == ["s1", "s2"]
     assert cards["materialious"]["openPrs"] is None and cards["materialious"]["prsError"] == "HTTP 401"
@@ -332,12 +340,16 @@ def test_review_button_only_with_the_flag_and_only_once_per_pr(local, monkeypatc
                           task(id="nopr", repo="jobs", branch="none", readyForReview=True),
                           task(id="running", repo="jobs", branch="b2", readyForReview=True),
                           task(id="done", repo="jobs", branch="b3", readyForReview=True),
-                          task(id="failed", repo="jobs", branch="b4", readyForReview=True)]))
+                          task(id="failed", repo="jobs", branch="b4", readyForReview=True),
+                          task(id="both", repo="jobs", branch="b1", readyForReview=True,
+                               prUrls=["https://github.com/o/jobs/pull/4"])]))
     body = client(store).get("/api/state").json()
-    got = {t["id"]: t["review"] for t in body["tasks"]}
+    got = {t["id"]: t["reviews"] for t in body["tasks"]}
     assert asked == [["o/jobs#1", "o/jobs#2", "o/jobs#3", "o/jobs#4"]]
-    assert got["unflagged"] is None and got["nopr"] is None
-    assert got["fresh"]["action"] == "run" and got["fresh"]["state"] is None
-    assert got["running"]["action"] is None and got["running"]["state"] == "running"
-    assert got["done"]["action"] is None and got["done"]["findings"] == "ship it\nnits: none"
-    assert got["failed"]["action"] == "retry"
+    assert got["unflagged"] == [] and got["nopr"] == []
+    assert [(r["key"], r["action"], r["state"]) for r in got["fresh"]] == [("o/jobs#1", "run", None)]
+    assert got["running"][0]["action"] is None and got["running"][0]["state"] == "running"
+    assert got["done"][0]["action"] is None and got["done"][0]["findings"] == "ship it\nnits: none"
+    assert got["failed"][0]["action"] == "retry"
+    # One button per open PR without a review: the session's branch PR and the one it opened.
+    assert [(r["key"], r["action"]) for r in got["both"]] == [("o/jobs#1", "run"), ("o/jobs#4", "retry")]

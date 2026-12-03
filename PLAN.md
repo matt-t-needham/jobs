@@ -99,6 +99,8 @@ restarts and reinstalls. One PR per piece (piece 3 also needs one PR each in `bi
   held. The broker starts `claude -p` (main model) in the session's worktree with
   `/fresh-eyes-review` against its PR. The skill is `~/.claude/skills/fresh-eyes-review`
   (`disable-model-invocation`, so it must be the prompt's slash command: prove this first).
+- Since 2026-12-03 the review runs in a checkout of its own, of the PR's head, and a
+  session's PRs include those its subagents opened (DESIGN.md §9b, §9e).
 - Findings appear on the card as returned; nothing is fixed automatically. At most one
   review per PR: once reviewed, the button is disabled for it.
 

@@ -20,7 +20,7 @@ a documented API, so it can change between Claude Code releases (see §7).
 | `jobs/<id>/state.json` | Background jobs only: `sessionId`, `cwd`, `name`, `state` (`working` / `blocked` / `done`), `detail`, `needs` (what it is waiting on you for), `suggestedReply`, `children` (subagent fan-out), `tokens`, `cliVersion` | The best status signal. `needs` is the "what does it want from me" line on a tile. Join to sessions by the session file's `jobId` (else `parkedJobId`), falling back to `sessionId`: a resumed session has a new `sessionId` but keeps its `jobId`. |
 | `jobs/<id>/timeline.jsonl` | State history with timestamps and one-line details | Gives "last did X, N min ago" and progress over time. |
 | `projects/<encoded-cwd>/<sessionId>.jsonl` | Full transcript; its tail holds `cost-state` (cost, tokens, model, duration) | Large. Read only the tail, and only for metadata. Also the history: a top-level transcript changed in the last 14 days whose head records carry `entrypoint: "cli"` is a session started at a terminal, listed as ended when nothing else claims it. `sdk-cli` is `claude -p` (the broker, the tick, summaries) and is never listed. The head (entrypoint, `cwd`) is read once per file. |
-| `projects/<encoded-cwd>/<sessionId>/` | Subagent transcripts for that session | Optional: count subagents still running. |
+| `projects/<encoded-cwd>/<sessionId>/subagents/*.jsonl` | Subagent transcripts for that session | Where most PRs are opened: the main chat stays in the project's checkout and its subagents work in worktrees or clones. The collector takes the PR URL from each Bash `gh pr create` result here and in the main transcript (§9b), and nothing else. |
 | `stats-cache.json`, `policy-limits.json` | Usage and plan limits | For a usage-limit panel. |
 | `gh-pr-status-cache.json` | PR status Claude Code has already looked up | Could mark a task "done" on merge without calling GitHub ourselves. |
 | transcript records' `gitBranch`; a `.git` entry above the `cwd` | Branch; repo root or worktree | The repo label (a worktree's `.git` is a file, so it gives the task slug or JIRA key, `abc-1234-…`) and the branch, without running git. |
@@ -511,9 +511,25 @@ short Haiku summary: what happened, without reading a transcript.
   date; anything not good is failed. A snapshot without `contextHash` (an older collector)
   makes every summary out of date, never current.
 - **PRs.** web.py asks the broker's `prs` action at most once a minute, with the Access JWT
-  of the request that needed it (the broker checks it), and joins by folder, then by head
-  branch = the session's branch. A failed call shows its error on every card; a repo that
-  fails shows its own error, never an empty list. A project card counts its repo's open PRs.
+  of the request that needed it (the broker checks it). A session's PRs are the union of:
+  - its folder's repo's PRs whose head branch is the session's branch (joined by folder,
+    then branch), and
+  - the PRs it or any of its subagents opened: the collector's `prUrls`. For each listed
+    task it reads the transcript and `<sessionId>/subagents/*.jsonl`, keeps each Bash
+    tool call whose command matches `gh pr create`, and takes the PR URLs
+    (`https://github.com/<owner>/<repo>/pull/<n>`, rebuilt from the regex's parts) from
+    that call's `tool_result`, error results included (`gh` names the existing PR when one
+    is open already). A URL anywhere else (a prompt, the model's text, another command's
+    output) doesn't count, and no other transcript text is kept. Each file is read whole
+    once, then only appended bytes (per path: inode and the offset of the next whole line);
+    deduped, at most 20 per session. This is how a main chat that stays in the project's
+    checkout while its subagents open PRs from worktrees gets its PRs.
+
+  Each `prUrls` PR is joined to the broker's list by owner/repo and number, in any repo, for
+  its title and state; one the list doesn't have (a repo that isn't configured, or merged
+  long ago) still shows, as a link with its state unknown. Merged PRs stay (the card is the
+  record). A failed call shows its error on every card; a repo that fails shows its own
+  error, never an empty list. A project card counts its repo's open PRs.
 - **Logs.** summarize.py prints one line per call and one per run to
   `~/jobs/broker/summarize.log`: session id prefix, ok or `FAILED` with the CLI's error,
   duration, counts. Never summary or transcript text (model text is never logged, even on
@@ -636,27 +652,37 @@ from its card with one click. The findings appear on the card exactly as returne
 is fixed automatically: what to do with them is Matt's review rule (show, judge, ask).
 
 - **The offer.** The session calls `report_status` with `ready_for_review: true` (§8,
-  status cards). The card's Fresh-eyes review block shows **Run fresh-eyes review** only
-  when the flag is set, the session has an open PR (joined by head branch, as the cards
-  already do) and that PR has no review record. The click asks to confirm, then is Matt's
-  go-ahead.
+  status cards). The card's Fresh-eyes review block shows **Run fresh-eyes review** for
+  each of the session's open PRs (§9b: head branch or `prUrls`; an open state the broker's
+  list confirms) that has no review record, and only while the flag is set. The click asks
+  to confirm, then is Matt's go-ahead for that PR.
 - **Once per PR.** A record is keyed by PR (`owner/repo#n`), not by session, so a resumed
   session sees the same review. A running review shows its shape and when it started; a
   done one shows "Reviewed <time>" and the findings; neither offers the button again. A
   failed run produced no review, so it shows its error and offers **Retry review**, and
   only then.
-- **The broker checks it all again** (`review`, sessionId); the page is never trusted.
-  The card file itself (`~/jobs/cards/<sid>.json`) must say `readyForReview: true`; the
-  session's cwd and branch come from the last record of its transcript that names them
-  (the collector reads the branch from the same field); the folder must exist; `gh pr list
-  --head <branch> --state open`, run in that folder, must find exactly one open PR; no
-  running or done record may exist for it; and the usage gate must pass: the tick's own
-  `usage_block(read_usage())`, as Start now uses it (Matt, 2026-12-03). Any refusal comes
-  back with its reason, which the card shows. Then, under `~/jobs/reviews/.lock`, it writes
-  the running record **before** launching, so a second click finds it.
+- **The broker checks it all again** (`review`, sessionId + `pr` = `owner/repo#n`); the
+  page is never trusted. The card file itself (`~/jobs/cards/<sid>.json`) must say
+  `readyForReview: true`; the PR must be one of the session's, re-derived by the broker:
+  in the snapshot's `prUrls` for that session (the collector's file, `snapshotFile`), or
+  else among `gh pr list --head <branch> --state open` run in the session's folder (cwd and
+  branch from the last transcript record that names them); `gh pr view` must say it's open;
+  its repo must be configured (`repos` → `projectDirs`), so there is a local folder to
+  clone; no running or done record may exist for it; and the usage gate must pass: the
+  tick's own `usage_block(read_usage())`, as Start now uses it (Matt, 2026-12-03). Any
+  refusal comes back with its reason, which the card shows.
+- **Checkout.** The review never runs in the session's folder (a main chat's folder is the
+  project's main checkout, on whatever branch). `reviews.checkout` makes one of its own,
+  `~/jobs/reviews/src/<owner>_<repo>_<n>-<ms>`: `git clone --no-checkout` of the project's
+  local folder (fast, no network), `origin` set to that folder's GitHub remote (which must
+  name the PR's repo), `git fetch origin pull/<n>/head` and `git checkout --detach
+  FETCH_HEAD`. A failed step leaves nothing behind. The checkout is made outside the lock
+  (it fetches from GitHub); then, under `~/jobs/reviews/.lock`, the once-per-PR check runs
+  again, and the broker writes the running record (with `checkout`) **before** launching,
+  so a second click finds it. A refusal there, or a failed launch, removes the checkout.
 - **Launch.** `claude -p "/fresh-eyes-review <PR url> …" --model opus --output-format json`
-  (Opus: the most capable model the subscription runs, §12 Model), cwd the session's
-  folder, its own session (`start_new_session`), output to the record's `.log`. The skill
+  (Opus: the most capable model the subscription runs, §12 Model), cwd the checkout,
+  its own session (`start_new_session`), output to the record's `.log`. The skill
   has `disable-model-invocation`, so the slash command must open the prompt (a slash
   command in a `-p` prompt is a user invocation). The prompt adds: review `gh pr diff`, not
   `master...HEAD`, and report the findings only; do not fix anything, commit, push or
@@ -674,16 +700,19 @@ is fixed automatically: what to do with them is Matt's review rule (show, judge,
   broker reads a record, and from `broker/summarize.py`'s 10-minute cron run
   (`finalise_all`, before the summaries), so a review finishes on the board even when the
   broker that started it restarted. A record stores the pid and its `/proc` start time, so
-  a reused pid isn't mistaken for the review.
+  a reused pid isn't mistaken for the review. Finishing (done or failed) removes the
+  record's checkout; `finalise_all` also sweeps `src/` of anything over an hour old that no
+  running record names (a broker that died mid-clone, a removal that failed).
 - **Records.** `~/jobs/reviews/<owner>_<repo>_<n>.json` (owners can't contain `_`, so the
-  stem names one PR) = `{key, url, sessionId, branch, state, startedAt, finishedAt, pid,
+  stem names one PR) = `{key, url, sessionId, state, startedAt, finishedAt, checkout, pid,
   pidStart, findings, error}`, and the CLI's output in `<owner>_<repo>_<n>.log`. Directory
   0700, files 0600, matt's, never mounted. A retry overwrites both.
 - **Web.** The web asks `reviews` (prKeys, at most 300) itself for the PRs joined to the
   board's sessions (it isn't in `BROKER_ACTIONS`), caches it 5 s, and asks again at once
   after a `review`; a failed ask keeps the last answer on show with `reviewsError`. Each
-  task gets `review`: `{action: run|retry|null, pr, state, startedAt, finishedAt, findings,
-  error, url}`, or null when there's nothing to show. The findings are plain text through
+  task gets `reviews`: one `{key, pr, url, action: run|retry|null, state, startedAt,
+  finishedAt, findings, error}` per PR of the session that has a review or offers one
+  (empty when there's nothing to show). The findings are plain text through
   `textContent`, line breaks kept.
 - **Logs and audit.** The audit line names the session, never the findings. The broker
   logs the PR key, session id prefix and pid; summarize.py logs counts.
@@ -691,8 +720,9 @@ is fixed automatically: what to do with them is Matt's review rule (show, judge,
   The unit has the default `KillMode=control-group`, so `systemctl restart jobs-broker`
   (or stop) kills a running review, as it does Start now agents; the finaliser then marks
   it failed and the card offers a retry. Restart the broker when no review is running. The
-  unit's `MemoryMax=2G` and `TasksMax=256` are shared with them, and `ReadOnlyPaths`
-  makes `~/apps/jobs` read-only to a review of a jobs PR (it only reads).
+  unit's `MemoryMax=2G` and `TasksMax=256` are shared with them, and the checkouts live under
+  `~/jobs` (read-write to the unit); `ReadOnlyPaths` keeps `~/apps/jobs` read-only, which a
+  clone from it doesn't mind (it only reads).
 
 ## 10. Build order
 
