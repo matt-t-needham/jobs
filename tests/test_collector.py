@@ -208,6 +208,21 @@ def test_format_change_is_a_warning_not_a_tile(env):
     assert any("format changed" in w and "9.9.9" in w for w in snap["warnings"])
 
 
+def test_session_without_status_is_starting_until_it_is_old(env):
+    # Claude Code writes the file at startup and adds status a moment later.
+    session(env, os.getpid(), "s1", env["home"] / "apps", startedAt=NOW, version="2.1.335")
+    path = env["claude"] / "sessions" / f"{os.getpid()}.json"
+    d = json.loads(path.read_text())
+    del d["status"]
+    path.write_text(json.dumps(d))
+    snap = Collector(env["cfg"]).snapshot()
+    assert snap["tasks"] == [] and snap["warnings"] == []
+    d["startedAt"] = NOW - collector.STARTING_MS - MIN
+    path.write_text(json.dumps(d))
+    snap = Collector(env["cfg"]).snapshot()
+    assert any("lacks or mistypes status" in w and "2.1.335" in w for w in snap["warnings"])
+
+
 def test_unknown_status_value_warns(env):
     session(env, os.getpid(), "s1", env["home"] / "apps", status="pondering")
     snap = Collector(env["cfg"]).snapshot()
