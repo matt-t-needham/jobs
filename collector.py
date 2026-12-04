@@ -72,6 +72,10 @@ HEAD_READ = 64 * 1024                   # bytes read from the start, once, for t
 
 # Transcript written this long after the session's last status change: it's working.
 TRANSCRIPT_LEAD_MS = 10_000
+# Claude Code writes a session file at startup and adds `status` a moment later
+# (seen 2.1.328-2.1.335, gone by the next 2 s poll). A file this young without
+# one is starting, not a format change.
+STARTING_MS = 60_000
 TEXT_LIMITS = {"name": 120, "detail": 200, "needs": 300, "goal": 200, "now": 200, "turn": 600, "step": 200}
 # A status card older than this is a guess again (the session may have moved on
 # without reporting). Cards are written by status_mcp.py.
@@ -799,6 +803,11 @@ class Collector:
             pid, sid, cwd, status = d.get("pid"), d.get("sessionId"), d.get("cwd"), d.get("status")
             missing = [k for k, v in (("pid", pid), ("sessionId", sid), ("cwd", cwd), ("status", status))
                        if v is None]
+            started = int_ms(d.get("startedAt"))
+            if (missing == ["status"] and isinstance(pid, int) and isinstance(sid, str)
+                    and isinstance(cwd, str) and started is not None
+                    and now_ms() - started < STARTING_MS):
+                continue  # still starting: listed once it has a status
             if missing or not (isinstance(pid, int) and isinstance(sid, str) and isinstance(cwd, str)
                                and isinstance(status, str)):
                 warnings.append(f"session file format changed: {name} lacks or mistypes "
