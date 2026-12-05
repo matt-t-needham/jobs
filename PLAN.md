@@ -106,8 +106,7 @@ restarts and reinstalls. One PR per piece (piece 3 also needs one PR each in `bi
 
 ## Out of scope (recorded as jobs todos)
 
-Hold-up metrics (DESIGN §11), the usage-limits panel, the laptop instance (broker features
-simply don't appear without a broker), cloud sessions, the main agent routing requests,
+Hold-up metrics (DESIGN §11), the usage-limits panel, cloud sessions, the main agent routing requests,
 limiting how often agents bother other people.
 
 ## Verify

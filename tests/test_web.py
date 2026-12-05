@@ -6,6 +6,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+import auth
 import collector
 import config
 import web
@@ -26,9 +27,9 @@ def snap(**over):
 
 
 @pytest.fixture
-def local(monkeypatch):
-    monkeypatch.setattr(config, "LOCAL_ONLY", True)
-    monkeypatch.setattr(config, "ACCESS_AUD", "")
+def signed_in(monkeypatch):
+    """Every request passes the Access check (the JWT tests cover the check itself)."""
+    monkeypatch.setattr(auth, "access_verified", lambda request: True)
 
 
 def client(store, host="127.0.0.1"):
@@ -36,7 +37,6 @@ def client(store, host="127.0.0.1"):
 
 
 def test_no_aud_refuses_everything_but_healthz(monkeypatch):
-    monkeypatch.setattr(config, "LOCAL_ONLY", False)
     monkeypatch.setattr(config, "ACCESS_AUD", "")
     store = web.Store()
     store.set(snap())
@@ -47,24 +47,18 @@ def test_no_aud_refuses_everything_but_healthz(monkeypatch):
 
 
 def test_missing_jwt_refused_when_aud_set(monkeypatch):
-    monkeypatch.setattr(config, "LOCAL_ONLY", False)
     monkeypatch.setattr(config, "ACCESS_AUD", "a" * 64)
     assert client(web.Store(), "jobs.bix.computer").get("/api/state").status_code == 403
 
 
 def test_bad_jwt_refused(monkeypatch):
-    monkeypatch.setattr(config, "LOCAL_ONLY", False)
     monkeypatch.setattr(config, "ACCESS_AUD", "a" * 64)
     r = client(web.Store(), "jobs.bix.computer").get(
         "/api/state", headers={"cf-access-jwt-assertion": "not.a.jwt"})
     assert r.status_code == 403
 
 
-def test_local_only_rejects_foreign_host(local):
-    assert client(web.Store(), "evil.example").get("/api/state").status_code == 400
-
-
-def test_state_filters_unknown_keys(local):
+def test_state_filters_unknown_keys(signed_in):
     store = web.Store()
     store.set(snap())
     body = client(store).get("/api/state").json()
@@ -73,7 +67,7 @@ def test_state_filters_unknown_keys(local):
     assert body["warnings"] == []
 
 
-def test_stale_snapshot_warns_and_fails_healthz(local, monkeypatch):
+def test_stale_snapshot_warns_and_fails_healthz(signed_in, monkeypatch):
     monkeypatch.setattr(config, "STALE_SECONDS", 60)
     store = web.Store()
     store.set(snap(generatedAt=int((time.time() - 600) * 1000)))
@@ -86,7 +80,7 @@ def task(**over):
     return {k: None for k in collector.TASK_KEYS} | {"status": "idle", "projectId": "bix"} | over
 
 
-def test_a_failed_summary_is_shown_failed_and_an_old_one_never_as_current(local, monkeypatch, tmp_path):
+def test_a_failed_summary_is_shown_failed_and_an_old_one_never_as_current(signed_in, monkeypatch, tmp_path):
     # s1: the last attempt failed; its good summary survives only as `earlier`.
     # s2: a good summary of an older slice: out of date, not current.
     (tmp_path / "s1.json").write_text(json.dumps({
@@ -108,7 +102,7 @@ def test_a_failed_summary_is_shown_failed_and_an_old_one_never_as_current(local,
     assert got["s3"] == {"state": "current", "text": "about this slice", "at": 1000, "error": None, "earlier": None}
 
 
-def test_needs_you_queue_never_drops_an_unsorted_or_failed_task(local, monkeypatch, tmp_path):
+def test_needs_you_queue_never_drops_an_unsorted_or_failed_task(signed_in, monkeypatch, tmp_path):
     sorts = tmp_path / summarize.SORTS_DIR
     sorts.mkdir()
     h = summarize.needs_hash
@@ -136,7 +130,7 @@ def test_needs_you_queue_never_drops_an_unsorted_or_failed_task(local, monkeypat
     assert q["todos"] is None and q["todosError"] == "the broker isn't reachable"
 
 
-def test_a_suggestion_and_a_suggestion_answer_reach_the_queue(local, monkeypatch):
+def test_a_suggestion_and_a_suggestion_answer_reach_the_queue(signed_in, monkeypatch):
     """ai.Bix's done suggestions ride on the broker's todo list into the queue, and an answer
     from the page asks for the list again, so the row goes on the next state."""
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
@@ -165,7 +159,7 @@ def test_a_suggestion_and_a_suggestion_answer_reach_the_queue(local, monkeypatch
     assert c.get("/api/state").json()["queue"]["suggestions"] == []
 
 
-def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(local, monkeypatch):
+def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(signed_in, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
 
     def fake(socket_path, req):
@@ -210,13 +204,13 @@ def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(local, monke
     assert cards["materialious"]["openPrs"] is None and cards["materialious"]["prsError"] == "HTTP 401"
 
 
-def test_broker_proxy_is_off_without_a_broker_socket(local, monkeypatch):
+def test_broker_proxy_is_off_without_a_broker_socket(signed_in, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "")
     r = client(web.Store()).post("/api/broker/todos", json={})
     assert r.status_code == 404
 
 
-def test_broker_proxy_forwards_only_known_fields_and_the_visitors_token(local, monkeypatch):
+def test_broker_proxy_forwards_only_known_fields_and_the_visitors_token(signed_in, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
     seen = {}
 
@@ -234,14 +228,14 @@ def test_broker_proxy_forwards_only_known_fields_and_the_visitors_token(local, m
                     "project": "jobs", "todoId": "a", "expected": 0, "to": 1}
 
 
-def test_broker_proxy_refuses_actions_it_doesnt_forward(local, monkeypatch):
+def test_broker_proxy_refuses_actions_it_doesnt_forward(signed_in, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
     c = client(web.Store())
     for action in ("send", "take_over", "approval_request", "inbox"):
         assert c.post(f"/api/broker/{action}", json={}).status_code == 404
 
 
-def test_a_redirect_shows_on_its_session_at_once(local, monkeypatch):
+def test_a_redirect_shows_on_its_session_at_once(signed_in, monkeypatch):
     """The inbox list is cached, but a redirect through the page asks again, so the card
     shows the new message as queued on the very next state."""
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
@@ -270,13 +264,13 @@ def test_a_redirect_shows_on_its_session_at_once(local, monkeypatch):
     assert [(m["text"], m["state"]) for m in inbox["messages"]] == [("switch to plan B", "queued")]
 
 
-def test_no_snapshot_yet(local):
+def test_no_snapshot_yet(signed_in):
     c = client(web.Store())
     assert c.get("/api/state").json()["warnings"] == ["Waiting for the collector's first snapshot."]
     assert c.get("/healthz").status_code == 503
 
 
-def test_security_headers_and_static(local):
+def test_security_headers_and_static(signed_in):
     c = client(web.Store())
     r = c.get("/")
     assert r.status_code == 200
@@ -341,7 +335,7 @@ def _wait(cond, timeout=2.0):
     raise AssertionError("condition not met")
 
 
-def test_review_button_only_with_the_flag_and_only_once_per_pr(local, monkeypatch):
+def test_review_button_only_with_the_flag_and_only_once_per_pr(signed_in, monkeypatch):
     """Run is offered when the session says it's ready and its open PR has no review; a
     running or done review offers nothing; a failed one offers a retry."""
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")

@@ -2,12 +2,11 @@
 
 A local dashboard of every running Claude task, grouped by project. Each tile is one task
 and shows a name, its project, and a shape and colour that give its status. This document
-covers the data sources, the data model, the process layout, how it is deployed on each
-kind of machine, and the styling every instance shares.
+covers the data sources, the data model, the process layout, how it is deployed, and the
+styling.
 
-Written 2026-11-18 against Claude Code 2.1.327. The design is deliberately not tied to one
-machine: §3 describes roles, §4 the two ways of deploying them, and §9 the bix.computer
-deployment (jobs.bix.computer).
+Written 2026-11-18 against Claude Code 2.1.327. §3 describes roles, §4 how they are
+deployed, and §9 how that fits the bix.computer suite (jobs.bix.computer).
 
 ## 1. What Claude Code already records
 
@@ -36,7 +35,7 @@ messaging socket path and `.key` files beside the session files are never read.
 ## 2. Data model
 
 ```
-Machine  { id, label ("work-laptop" | "bix"), lastSeen }
+Machine  { id, label ("bix"), lastSeen }
 Project  { id, name, roots[] }
 Task     { id = sessionId, machineId, projectId, name, kind (interactive | bg),
            status, detail, needs, repo?, branch?, pr?, startedAt, lastActivityAt,
@@ -46,21 +45,9 @@ Task     { id = sessionId, machineId, projectId, name, kind (interactive | bg),
 ### Project mapping
 
 A session's `cwd` maps to a project through an ordered list of path-prefix rules in a
-per-machine config file, first match wins. Anything that matches no rule is ignored.
-
-Work laptop:
-
-```json
-{ "machine": { "id": "work-laptop", "label": "work laptop" },
-  "projects": [
-    { "match": "~/work-a", "name": "work-a" },
-    { "match": "~/work-b", "name": "work-b" } ] }
-```
-
-(`~/work-a` includes every repo and worktree under it.) The config is JSON because the
-collector uses only the standard library, and `tomllib` needs Python 3.11.
-
-bix:
+config file, first match wins (a match includes every repo and worktree under it).
+Anything that matches no rule is ignored. The config is JSON because the collector uses
+only the standard library, and `tomllib` needs Python 3.11.
 
 `config/bix.json`: the whole suite is one project, and the tile's repo label is the
 subproject (bix-ai, health, …):
@@ -105,8 +92,7 @@ The enum is the contract between the collector and the UI. How each status looks
 
 ## 3. Roles
 
-The system has three roles. They are described independently of language and service
-manager, because §4 runs them in different shapes on different machines.
+The system has three roles; §4 says where each runs.
 
 ```
  ~/.claude/{sessions,jobs,projects}        Claude Code hooks (optional)
@@ -169,7 +155,7 @@ so every workspace reports the same way. Each runs
 
 `hook.py` writes one small JSON file per event (event, `sessionId`, time, and for
 `Notification` its `notification_type` and message) into a spool directory, instead of
-calling the collector over HTTP. That keeps one mechanism on every machine, works when the
+calling the collector over HTTP. That works when the
 collector is down (it catches up on start), and means the collector never listens on a
 port. The collector deletes each file as it reads it. A hook event counts only when it is
 newer than the session file's own status change. `PostToolUse` clears a permission prompt
@@ -178,55 +164,46 @@ redirects (§9d). `idle_prompt` and `auth_success` notifications don't count as
 needs-you. The `notification_type` names are from the hooks documentation and haven't yet
 been seen on this machine.
 
-## 4. Deployment shapes
+## 4. Deployment
 
-The same code runs in one of two shapes, chosen by config.
+Jobs runs on bix only, split in two:
 
-| | **Single process** (work laptop) | **Split** (bix) |
-|---|---|---|
-| Processes | Collector and server in one process | Collector on the host; server in a container |
-| Snapshot hand-off | In memory | Collector writes it atomically (temp file + rename) to a snapshot directory the server mounts read-only and watches |
-| Listens on | `127.0.0.1:<port>` only | Server on `127.0.0.1:<port>`, published through the tunnel behind Cloudflare Access |
-| Started by | launchd (`~/Library/LaunchAgents`) running uvicorn from the virtualenv | systemd unit running `python3 -I` for the collector; the compose stack for the server |
-| Who can see it | That machine's user | Matt, through Access |
+| | |
+|---|---|
+| Processes | Collector on the host; server in a container |
+| Snapshot hand-off | Collector writes it atomically (temp file + rename) to a snapshot directory the server mounts read-only and watches |
+| Listens on | Server on `127.0.0.1:<port>`, published through the tunnel behind Cloudflare Access |
+| Started by | systemd unit running `python3 -I` for the collector; the compose stack for the server |
+| Who can see it | Matt, through Access |
 
-Why split on bix: the bix threat model treats anything on the tunnel as internet-facing,
+Why split: the bix threat model treats anything on the tunnel as internet-facing,
 and no single compromise may reach the host as `matt`. Reading `~/.claude` needs the host
 user, and containers must never mount `~/.claude`. So the part that reads `~/.claude` has
 no listener and no network, and the part that listens can only see the snapshot.
 
-**Nothing machine-specific in code.** Paths (`~/.claude`, project roots, spool, snapshot
-directory), the port, the shape and the machine label come from a per-machine config file
-with sensible defaults. A machine with no `~/work-b` simply shows no work-b tiles.
+**Paths in config, not code.** Paths (`~/.claude`, project roots, spool, snapshot
+directory) and the machine label come from `config/bix.json` (the broker's from
+`config/broker.json`), with sensible defaults.
 
 **Language and frameworks.** Python throughout, matching the rest of the bix suite.
 
 - **Collector:** Python 3 standard library only, no packages, run with `python3 -I`. It
-  runs on the system Python of any machine (3.12 on bix; macOS's `python3`), so it needs
-  no virtualenv and nothing to install. Keep to features from Python 3.9 so an older
+  runs on the host's system Python (3.12 on bix), so it needs no virtualenv and nothing
+  to install. Keep to features from Python 3.9 so an older
   system Python still works.
 - **Server:** FastAPI + uvicorn, pinned to the versions the other bix services use
   (`fastapi==0.115.6`, `uvicorn==0.34.0`). `/api/events` is a `StreamingResponse` with
-  `text/event-stream`. In the split shape it runs in a `python:3.12-slim` image; in the
-  single-process shape it runs from a small virtualenv, and the collector runs inside it as
-  a background task.
+  `text/event-stream`. It runs in a `python:3.12-slim` image.
 - **UI:** static HTML, CSS and plain JavaScript served by the server. No build step, no
   framework.
 - **Tests:** pytest. The collector's adapters are tested against fixture copies of real
   (scrubbed) `~/.claude` files, one set per Claude Code version we've seen.
 
-## 5. One instance per machine
+## 5. One machine
 
-Each instance covers only the machine it runs on. Nothing is shared between machines in
-this version: jobs.bix.computer shows bix's tasks, and the work laptop's dashboard stays on
-its own `127.0.0.1`.
-
-Keep the door open for linking machines later. Every `Task` carries a `machineId`, and the
-API returns `{ machine, projects, tasks }`, so a later version can merge several instances'
-`/api/state` into one view without changing the format. If that happens, instances
-exchange task metadata only (name, status, project, `needs`), never transcript content:
-transcripts hold employer code and data that must not leave a work machine. In
-particular, a work instance never pushes to jobs.bix.computer.
+Jobs covers bix only: jobs.bix.computer shows bix's tasks. Every `Task` still carries a
+`machineId`, and the API returns `{ machine, projects, tasks }`, so the format would not
+need to change if another machine were ever added.
 
 ## 6. Out of scope
 
@@ -245,9 +222,8 @@ particular, a work instance never pushes to jobs.bix.computer.
 - **Internal file formats change.** Pin parsing to the fields we use, tolerate missing
   ones, log the Claude Code `version` from each session file, and show a "source format
   changed" warning instead of wrong tiles. Hooks are the fallback.
-- **Exposure.** The API carries task names and `needs` lines. Single-process instances
-  bind to `127.0.0.1` only. A tunnelled instance sits behind an identity check
-  (Cloudflare Access on bix). No transcript text reaches the API: only Haiku's summaries of
+- **Exposure.** The API carries task names and `needs` lines. The server sits behind
+  Cloudflare Access and checks its JWT itself. No transcript text reaches the API: only Haiku's summaries of
   the redacted context slices (§9b), and the slices themselves stay on the host.
 - **Hostile text.** `name`, `detail` and `needs` are written by a model, which may have
   read untrusted input. The UI inserts them as text, never as HTML, and the server sends a
@@ -368,7 +344,7 @@ project follows (from `bix/CLAUDE.md`), plus what they mean for this page.
 
 ## 9. On bix (jobs.bix.computer)
 
-How the split shape (§4) fits the bix suite's rules. Built 2026-11-18; `jobs/CLAUDE.md`
+How the deployment (§4) fits the bix suite's rules. Built 2026-11-18; `jobs/CLAUDE.md`
 has the commands and gotchas.
 
 - **Collector:** a host systemd unit `jobs-collector`, `User=matt`, hardened like
@@ -388,8 +364,7 @@ has the commands and gotchas.
 - **Access:** tunnel hostname `jobs.bix.computer` → `http://localhost:3018`, Cloudflare
   Access in front, `access = ["jobs.bix.computer"]`. The app also checks the Access JWT
   on every route but `/healthz`, as fetch and remote do, so it fails closed if the Access
-  app is missing or the tunnel route is added first. A laptop instance runs with
-  `LOCAL_ONLY=1` instead: no JWT, and only `localhost`/`127.0.0.1` Host headers.
+  app is missing or the tunnel route is added first.
 - **Project rule:** `~/apps` → `bix`, subproject as the repo label (§2).
 - **Logs:** one event per line, `<UTC timestamp> <LEVEL> <component> <message>`, problems
   as `WARNING`/`ERROR` only. Source-format changes log `WARNING`. No task names or `needs`
@@ -573,7 +548,7 @@ so he can work through one kind of ask in a sitting.
   row (its shape, "Todos not ready", the count): a real button with `aria-expanded`, 44 px
   tall, that opens the list in place, with a link to the Todos view filtered to not ready.
   Whether it's open lasts for the tab (`sessionStorage`). The blocked groups are always open. If the broker can't list the todos, the group shows the error, never an empty
-  list; without a broker (the laptop) there is no todo group.
+  list; without a broker socket there is no todo group.
 - **Sorting.** `broker/summarize.py`'s cron run sorts each task blocked on Matt before it
   writes summaries: the same `claude -p --model haiku` call with the same flags, on the
   redacted needs text between `<needs>` tags and the session's good summary, if any,
@@ -729,13 +704,12 @@ is fixed automatically: what to do with them is Matt's review rule (show, judge,
 ## 10. Build order
 
 1. Collector reading `sessions/` and `jobs/`, project mapper from `cwd`, snapshot, and the
-   single-process server with `/api/state`. A plain JSON page already answers "what's
+   server with `/api/state`. A plain JSON page already answers "what's
    running and what needs me".
 2. SSE push, liveness and staleness, git branch and worktree mapping.
 3. Transcript tail: last activity, cost.
 4. UI: tiles grouped by project, styled per §8.
-5. Hooks spool, service units (launchd; on bix the systemd unit, container, tunnel and
-   Access), usage limits panel.
+5. Hooks spool, the systemd unit, container, tunnel and Access, usage limits panel.
 6. Later, if wanted: instances on different machines talking to each other; cloud
    sessions.
 
@@ -937,7 +911,7 @@ names the session file, its cwd's first directory under `appsRoot` is the projec
 `name` the session name. Then it exports. `list_todos(project?, include_done=false)` reads
 id, project, state, text and why (cut to 300 characters); notes stay out. Project names are
 `[a-z0-9_-]{1,64}`. `todosDb`, `todosExport` and `appsRoot` come from `config/broker.json`;
-without `todosDb` (the laptop) both tools refuse. From a terminal:
+without `todosDb` both tools refuse. From a terminal:
 `python3 -I broker/todos_cli.py list [--project P] [--all] | show ID | add PROJECT TEXT
 [--why] [--notes]` (`add` is by Matt).
 
