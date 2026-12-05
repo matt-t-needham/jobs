@@ -874,6 +874,12 @@ id. Every writer (the broker, the tick, `add_todo`, ai.Bix's `workspace.py`) hol
 `flock` on the todos directory while it reads, replaces and commits a file. The lock is on
 the directory because an atomic replace gives the file a new inode.
 
+**Moving to a database** (2026-12-04, plan `bix-infra/plans/jobs/2026-12-04-todos-to-database.md`).
+`broker/todos_db.py` (SQLite store: random ids that survive edits, compare-and-set on state and
+`updated_at`, JSON export) and `broker/import_md.py` (one-off importer with `--dry-run`, which
+lists every non-item line as leftover) exist but are not wired in yet: everything above still
+reads and writes the markdown files through `broker/todos.py`.
+
 **The board's Todos view.** One list of every item across the project files, pending
 (0–2) by default, each with its source (the project file), author and state, the state
 drawn as a shape (dashed ring, play triangle, half-filled ring, tick, struck-through ring)
