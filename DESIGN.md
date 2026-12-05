@@ -302,7 +302,8 @@ project follows (from `bix/CLAUDE.md`), plus what they mean for this page.
   900 px it's one column that shows either the list or the viewport (`All sessions` goes back).
   The page is one screen: both columns scroll inside themselves (`100dvh`).
   - The list starts with the **"Needs you" queue** (§9c): the tasks blocked on Matt in four
-    groups, then the not-ready todos, each group with its label and shape.
+    groups, then ai.Bix's done suggestions, then the not-ready todos, each group with its
+    label and shape.
   - Then one **project card** per project (cards, 2026-12-03; §9b): a `.bix-label`
     heading (the repo label: `JOBS`, `BIX-AI`, …) with a session count in monospace, a meta
     line with the repo link and the open PR count, the project's Haiku roll-up, then its
@@ -433,7 +434,7 @@ has the commands and gotchas.
 The broker is `broker/broker.py`, a host daemon running as matt (`jobs-broker.service`).
 It is Jobs' only path for writing to the host: the jobs container never writes into the
 apps tree. Today it serves `todos`, `todo_set`, `todo_add`, `todo_edit`, `todo_start`
-(Start now) and `prs` (§12), `redirect` and `inbox` (§9d), and `review` and `reviews`
+(Start now), `todo_suggestion_done`, `todo_suggestion_keep` and `prs` (§12), `redirect` and `inbox` (§9d), and `review` and `reviews`
 (§9e). Summaries (§9b) are broker-owned too: `broker/summarize.py`, run by cron as
 matt, outside the socket.
 
@@ -547,8 +548,8 @@ At the top of the Tasks view, above the project cards: everything waiting on Mat
 so he can work through one kind of ask in a sitting.
 
 - **What's in it.** Every task blocked on Matt (`summarize.waits_on_you`: status
-  `needs-you` and `blocked.on == "you"`), plus every todo at state 0, any author, until
-  Matt marks it ready (§12). A task waiting on a usage limit, CI, a deploy, another task
+  `needs-you` and `blocked.on == "you"`), plus every todo ai.Bix thinks is done, until Matt
+  answers, and every todo at state 0, any author, until Matt marks it ready (§12). A task waiting on a usage limit, CI, a deploy, another task
   or anything else is not in it. Blocked on you means a permission or notification wait, a
   job in `blocked`, or a `report_status` card with `blocked.on: you`. When the process
   itself waits (a permission prompt, a blocked job, a notification) the collector says
@@ -562,6 +563,7 @@ so he can work through one kind of ask in a sitting.
   | Sign-off | hollow diamond | prod releases, emails, anything hard to undo |
   | Taste | upward triangle | design and product choices |
   | Question | ring with "?" | everything else |
+  | ai.Bix thinks these are done | tick (the Done shape) | each row "ai.Bix thinks this is done: <text>", with Mark done and Keep open |
   | Todos not ready | dashed ring (the todo state-0 shape) | todos to mark ready or edit; collapsed by default |
 
   Empty groups are hidden. A blocked row links to its session card (`#task=<id>`) and
@@ -588,8 +590,8 @@ so he can work through one kind of ask in a sitting.
 - **Never hidden.** The web files a task by its sort only when the sort is good and its
   `sourceHash` matches the needs text now. Otherwise the task sits in Question, marked
   "not sorted yet" (no sort, or a sort of an earlier request) or "sorting failed".
-- **Not-ready todos** come from the broker's `todos` action, cached for a minute like the
-  PRs, and refreshed at once after any `todo_*` write through the page.
+- **Not-ready todos and suggestions** come from the broker's `todos` action, cached for a
+  minute like the PRs, and refreshed at once after any `todo_*` write through the page.
 - **Tab title.** `(<n>) Jobs · bix.computer`, where n counts the blocked tasks in the
   queue (not the todos, which would swamp it). No prefix at zero.
 
@@ -811,11 +813,11 @@ still held). If it can't be recovered, it closes as `abandoned` with a `WARNING`
 
 The page says which signals are missing, rather than looking confident.
 
-## 12. Projects, todos and pull requests (agreed 2026-11-19; partly built)
+## 12. Projects, todos and pull requests (agreed 2026-11-19; todos in a database 2026-12-04)
 
 The board gains a view per project folder, alongside the global task list. Each
 project has its own agent, a coordinating main agent sits above them, and the project's
-todos live in a markdown file that everyone reads and the broker writes.
+todos live in one SQLite database that jobs owns.
 
 ```
 Matt ─▶ jobs.bix.computer (board)
@@ -832,86 +834,112 @@ Matt ─▶ jobs.bix.computer (board)
  task sessions: one worktree per task, branched from origin/<default>
 ```
 
-**Todos.** One file per project, the existing `bix-infra/todos/<project>.md` (not
-`GUIDE.md` or `ALL.md`). Each item is one line `- [N] text` with an optional indented
-continuation (`**Why:**`, `**Notes:**`, `**By:**`), where N is the state:
+**Todos** (plan `bix-infra/plans/jobs/2026-12-04-todos-to-database.md`). One SQLite
+database, `~/jobs/todos.db` (`todosDb` in `config/broker.json`), through one stdlib module,
+`broker/todos_db.py` (WAL, `PRAGMA user_version` migrations). The broker, the tick,
+`status_mcp.py` and `broker/todos_cli.py` run as matt on the host and open it directly;
+nothing in a container does. Without `todosDb` every todo action refuses. A todo is a row:
+id, project, state, text, why, notes, by, source (`matt`, `agent`, `ai.bix`), created,
+updated (when and by whom) and done_at. There is no history beyond the last update. States:
 
 | N | State | Who moves it there |
 |---|---|---|
 | 0 | not ready | written by you, an agent or ai.Bix |
 | 1 | ready to start | you, on the board |
 | 2 | in progress | the tick or Start now, when the project agent starts the item |
-| 3 | done | the tick, when the item's PR merges; you, with Mark complete |
-| 4 | dismissed | you, with Dismiss (kept in the file, not deleted) |
+| 3 | done | the tick, when the item's PR merges; you, with Mark complete or by agreeing with ai.Bix |
+| 4 | dismissed | you, with Dismiss (kept, not deleted) |
 
 Allowed moves: 0→1 (mark ready), 1→0 (not ready after all), 1→2 (start), 2→1 (release),
 2→3 (merged), 0/1→3 (Mark complete on the board; 2→3 too), 0/1/2→4 (Dismiss), 4→0
 (Restore). Done is final. The tick and Start now take only state-1 items and close only
 state-2 ones, so a dismissed item is never started.
 
-**Multi-line items** (2026-12-03). Text, Why and Notes may span lines. The item line holds
-the text's first line, and the id hashes only that line. The text's later lines follow
-directly under the item, Why's and Notes' later lines under their field line; each is
-indented four spaces, and a blank line inside a field is two spaces, so the block never
-ends early. Items, headings and fields are recognised only at column 0 (fields at one to
-three spaces), so a typed line like `- [1] x`, `## Done` or `Why:` stays text. Writers
-normalise any line break to `\n` and strip trailing whitespace, then add the markdown hard
-break (two trailing spaces) to every line of the block but the last. Older free-form lines
-under an item, indented two spaces, belong to no field: the board doesn't show them and an
-edit keeps them. Limits: text 4000 characters, Why and Notes 10000 each. The legacy checkboxes read as `[ ]` = 0 and `[x]` = 3, and an item is
-rewritten to the integer form only when its state changes. No item was migrated: none was
-at 1 or 2 when the states were renamed (2026-12-03).
+**Ids.** 10 hex characters, random at creation, never changed by an edit, so the
+`todo-<id>` branch and the `#todo=<project>/<id>` deep link last. Items imported from the
+old markdown files (`broker/import_md.py`, once, at the cut-over) keep their text-hash id,
+some with a `-n` suffix; 131 imported done items have no done date.
 
-**Author.** `**By:** Matt`, `**By:** agent:<project>/<session name>` or `**By:** ai.Bix`
-(ai.Bix may add its model and the date after the name). A missing or unrecognised By is
-Matt's: every item written before the By line existed was written or accepted by him.
+**Text.** Text, Why and Notes may span lines. Writers normalise any line break to `\n` and
+strip trailing whitespace. Limits: text 4000 characters, Why and Notes 10000 each. The
+board shows the text's first line as the title.
+
+**Author.** `by` is `Matt`, `agent:<project>/<session name>` or `ai.Bix (<actor>)`; the
+board's author is that, with any ai.Bix detail dropped.
 
 **Compare-and-set.** Every write names what the caller saw, and a stale view is refused,
-so an agent and the board can't both move the same item. Item identity is the text, with
-a suffix when two items share it, so an id survives a state change. An edit changes the
-text and so the id: it names the old id, old text and state, and the reply carries the new
-id. Every writer (the broker, the tick, `add_todo`, ai.Bix's `workspace.py`) holds an
-`flock` on the todos directory while it reads, replaces and commits a file. The lock is on
-the directory because an atomic replace gives the file a new inode.
+so an agent and the board can't both move the same item: a state change names the state,
+an edit the `updated_at`. Each write is one `BEGIN IMMEDIATE` transaction. Refusals never
+quote a todo's text, nor does the audit log.
 
-**Moving to a database** (2026-12-04, plan `bix-infra/plans/jobs/2026-12-04-todos-to-database.md`).
-`broker/todos_db.py` (SQLite store: random ids that survive edits, compare-and-set on state and
-`updated_at`, JSON export) and `broker/import_md.py` (one-off importer with `--dry-run`, which
-lists every non-item line as leftover) exist but are not wired in yet: everything above still
-reads and writes the markdown files through `broker/todos.py`.
+**The export.** After every write, `~/jobs/todos/export/todos.json` (`todosExport`) is
+rewritten in one step: `{"v": 1, "generated_at", "todos": [every row, all states]}`. It's
+for readers that can't open the database: ai.Bix (read-only bind) and the metrics page.
 
-**The board's Todos view.** One list of every item across the project files, pending
-(0–2) by default, each with its source (the project file), author and state, the state
-drawn as a shape (dashed ring, play triangle, half-filled ring, tick, struck-through ring)
-as well as a word.
+**ai.Bix suggests; it never writes.** The ai-router container gets
+`~/jobs/todos/inbox/` (`todosInbox`, read-write) and the export (read-only), never the
+database. ai.Bix drops one JSON file per suggestion in the inbox (v1: `add` or
+`complete`), and `broker/todos_inbox.py` ingests them: on every broker `todos` list and at
+the start of every tick. The broker makes both directories (0755) at startup. The inbox is
+a security boundary, since a compromised container controls every byte in it:
+- each file is opened `O_NOFOLLOW | O_NONBLOCK` relative to the inbox's fd and fstat'ed;
+  only a regular file with one link and at most 64 KiB is read. Dotfiles (writes in
+  progress) are skipped.
+- the JSON must be v1 exactly: the key set per kind, the project pattern, the length
+  limits, an id that exists.
+- `add` becomes state 0, source `ai.bix`, by `ai.Bix (<actor>)` (actor printable, at most
+  100 characters), whatever the file says. The tick never starts a state-0 item.
+- `complete` becomes a suggestion row (`suggestions`: todo, kind, the state ai.Bix saw,
+  actor, when), only for a todo still at 0 or 1 in the state it names. It never changes a
+  state.
+- anything else moves to `inbox/rejected/` with a `WARNING` naming the file and the reason,
+  never the text. Accepted files are deleted after their commit.
+- one `flock`, on `todos.db.inbox-lock` beside the database, serialises the broker and the
+  tick, so each file goes in once. It is outside the inbox on purpose: a lock or claim
+  directory inside it would be a path the container could swap for a link.
+
+**Suggestions in the queue** (§9c). "ai.Bix thinks this is done: <text>", with **Mark
+done** (`todo_suggestion_done`: the state ai.Bix saw → 3, compare-and-set and
+`ALLOWED_MOVES`, then the suggestion goes) and **Keep open** (`todo_suggestion_keep`: the
+suggestion goes). A suggestion is dropped automatically the moment its todo changes state
+any other way (the same transaction deletes it), so the queue never shows a stale one.
+
+**The board's Todos view.** One list of every todo, pending (0–2) by default, each with
+its project, author and state, the state drawn as a shape (dashed ring, play triangle,
+half-filled ring, tick, struck-through ring) as well as a word.
 Filters: project, author (Matt, agents, ai.Bix) and state (pending is 0–2; dismissed and
 done each have their own). The list is ordered by state (not ready, ready, in progress,
-dismissed, done), then project, then file order. An item opens in the viewport with its
-full text, Why and Notes (line breaks kept) and the actions its state allows: Mark ready
-(0); Start now and Not ready (1); Release (2); Edit, Mark complete and Dismiss (0–2, the
-last two after a confirm); Restore (4). Edit and New todo use multi-line fields. New todo
-adds one at state 0, By Matt. The broker actions: `todo_add` (project, text, why?, notes?),
-`todo_edit` (project, todoId, expected state, expectedText: the first line it saw; text,
-why, notes; an empty Why or Notes removes it) and `todo_set` (project, todoId, expected,
-to; Mark complete, Dismiss and Restore are moves). Each commits the file like the tick does; the
-commit message and the audit line never carry the todo's text.
+dismissed, done), then project, then the order they were added. An item opens in the
+viewport with its full text, Why and Notes (line breaks kept), its done date if it has one,
+and the actions its state allows: Mark ready (0); Start now and Not ready (1); Release (2);
+Edit, Mark complete and Dismiss (0–2, the last two after a confirm); Restore (4). Edit and
+New todo use multi-line fields. New todo adds one at state 0, by Matt. The broker actions:
+`todos` (every project with a todo or in `projectDirs`/`repos`, each item with its open
+suggestion), `todo_add` (project, text, why?, notes?), `todo_edit` (project, todoId,
+expectedUpdatedAt; text, why, notes; an empty Why or Notes clears it) and `todo_set`
+(project, todoId, expected, to; Mark complete, Dismiss and Restore are moves). Each writes
+the database and the export.
 
 **Start now** (`todo_start`, a state-1 item) starts the project agent at once under the
 tick's rules and through its code: the usage check (`read_usage`, `usage_block`: week above
 75% or session at or above 80% refuses), at most `MAX_RUNNING` agents started by the tick
-or Start now running, and one item in progress per project. `tick.start_ready` takes the
-todos lock, checks the cap, the project and the item, starts the agent, moves 1→2, records
-the agent in `agents.json` and commits. A refusal comes back with its reason, which the
+or Start now running, and one item in progress per project. `tick.start_ready` takes an
+`flock` on `~/jobs/broker/agents.lock` and checks the cap, then claims the item in one
+transaction (`todos_db.start`: it must be ready, and the project must have nothing in
+progress; 1→2), starts the agent (undoing the claim if it can't), records it in
+`agents.json` and exports. A refusal comes back with its reason, which the
 board shows; otherwise the night tick picks the item up.
 
 **Agents add todos with `add_todo`** (the `jobs-status` MCP server, beside
-`report_status`): `add_todo(project, text, why?, notes?)`. It always writes state 0, and
-`By` is `agent:<project>/<session name>` of the calling session: the server's parent pid
-names the session file, its cwd's first directory under the apps root is the project, and
-its `name` the session name. It appends to `## Pending` of `<project>.md` (creating the file
-from GUIDE.md's skeleton), under the todos lock, and commits like the broker. Project names
-are `[a-z0-9_-]+`, not `all` or `guide`. todosDir and todosRepo come from
-`config/broker.json`; without them (the laptop) the tool refuses.
+`report_status`): `add_todo(project, text, why?, notes?)`. It always writes state 0, source
+`agent`, by `agent:<project>/<session name>` of the calling session: the server's parent pid
+names the session file, its cwd's first directory under `appsRoot` is the project, and its
+`name` the session name. Then it exports. `list_todos(project?, include_done=false)` reads
+id, project, state, text and why (cut to 300 characters); notes stay out. Project names are
+`[a-z0-9_-]{1,64}`. `todosDb`, `todosExport` and `appsRoot` come from `config/broker.json`;
+without `todosDb` (the laptop) both tools refuse. From a terminal:
+`python3 -I broker/todos_cli.py list [--project P] [--all] | show ID | add PROJECT TEXT
+[--why] [--notes]` (`add` is by Matt).
 
 **Cron tick.** Once per night-time usage window, for up to three projects, a user-level
 cron entry starts the project agent (built: see below). It takes the oldest ready item (state 1), moves it to
@@ -923,17 +951,17 @@ Not built: which projects, and the crontab line, are Matt's to set.
 in the last 14 days) with `gh`, cached for a minute, and the board links each one to
 GitHub. A repo that fails to list shows its error, not an empty list.
 
-**Writes go through the broker.** The jobs container never writes into the apps tree.
-Every board action on a todo calls the broker, which edits the todo file under the same
-audit as the rest.
+**Writes go through the broker.** The jobs container never writes into the apps tree or
+the database. Every board action on a todo calls the broker, which writes the database
+under the same audit as the rest.
 
 **Model.** Everything Jobs starts (the main agent, project agents and task sessions) runs
 on the most capable model the subscription can use, which is Opus 5.5: the Fable alias needs
 usage credits. The page offers no choice. Revisit when credits or the subscription change.
 
-**Built first:** the todo parser and writer (`broker/todos.py`), the broker actions
-`todos`, `todo_set` and `prs`, and the board's Projects view with the todo list and PR
-links.
+**Built first** (2026-11-19, on markdown files; moved to the database 2026-12-04): the
+broker actions `todos`, `todo_set` and `prs`, and the board's Projects view with the todo
+list and PR links. `broker/todos.py` is now only the old files' parser, for the importer.
 
 **Built: the nightly tick** (`broker/tick.py`, cron as matt). Cron runs it every 10 minutes
 from 22:00 to 04:50, and it acts once per 5-hour usage window: at the first run after a
@@ -941,7 +969,7 @@ window begins, when that window began at or after 22:00. Each usage check is a `
 /usage` run, so the tick keeps the end of the last window it saw (`resets` in
 `~/jobs/broker/tick.json`) and does nothing, not even the usage check, until that time has
 passed: one check per window, not 42 a night. With no window running, the window it
-handles begins at that run. When it acts, it reads the usage first. If the week is above
+handles begins at that run. Every run first ingests ai.Bix's inbox. When it acts, it reads the usage first. If the week is above
 75% or the current session is at or above 80%, or the usage can't be read, it starts
 nothing. Otherwise it closes any
 in-progress todo whose `todo-<id>` PR has merged (2→3), then starts at most three agents,
@@ -950,7 +978,7 @@ one per project with no item in progress, each on that project's oldest ready to
 started by the tick or Start now run at once; agents started by hand don't count. A tick at the cap starts nothing. An
 agent is `claude -p` (Opus) in its own worktree on `todo-<id>`. It may read and edit, run git,
 `gh pr create`, the tests and `docker build`; anything else is refused without a person
-watching. It opens a draft PR and stops. Every state change is committed to the todos
-checkout and pushed (CLAUDE.md commit policy). **Not built:** the main agent's routing of
+watching. It opens a draft PR and stops. Every state change is written to the database
+(updated by `tick`) and the export rewritten. **Not built:** the main agent's routing of
 requests.
 

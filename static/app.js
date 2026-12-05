@@ -5,7 +5,8 @@
 // plan, its pull requests and where it runs. The Todos view (#todos) lists every
 // project's todos, and the Projects view (#projects) their counts and PRs, both from the
 // broker. Above the cards, the "Needs you" queue: every task blocked on Matt, in the
-// group Haiku sorted it into, then the todos not yet marked ready. Every string from the server goes in through textContent: names, details,
+// group Haiku sorted it into, then the todos ai.Bix thinks are done, then the todos not yet
+// marked ready. Every string from the server goes in through textContent: names, details,
 // needs and summaries are written by a model and may carry hostile text.
 
 const LABELS = {
@@ -283,8 +284,40 @@ function todoGroup(todos, error) {
   return g;
 }
 
-// The "Needs you" queue: fixed group order, empty groups hidden. Not-ready todos come
-// last; if the broker couldn't list them, the group shows the error instead.
+// ai.Bix thinks a todo is done: Matt agrees (Mark done) or not (Keep open). Each row links to
+// the todo and has both buttons beside it (not inside the link). A suggestion goes as soon
+// as its todo changes state any other way, so every row here is still current. The broker's
+// refusal, if any, shows above the rows until the next answer.
+let suggestionMsg = null;
+
+function suggestionRow(s) {
+  const li = el("li", "q-suggest");
+  const a = el("a", "row q-row");
+  a.href = todoHash(s.project, s.id);
+  a.append(el("span", "head"));
+  a.firstChild.append(el("span", "name", "ai.Bix thinks this is done: " + (s.text || "untitled")));
+  a.append(joined([el("span", "mono", s.project), s.actor ? el("span", null, s.actor) : null]));
+  const actions = el("div", "actions");
+  const act = (action, label) => button(label, action === "todo_suggestion_done" ? "btn" : "btn quiet", async () => {
+    actions.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    try {
+      await api(action, { suggestionId: s.suggestionId });
+      suggestionMsg = null;
+    } catch (err) {
+      suggestionMsg = err.message;
+      actions.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+      renderList();
+    }
+    projectsStamp += 1;
+  });
+  actions.append(act("todo_suggestion_done", "Mark done"), act("todo_suggestion_keep", "Keep open"));
+  li.append(a, actions);
+  return li;
+}
+
+// The "Needs you" queue: fixed group order, empty groups hidden. ai.Bix's done suggestions,
+// then not-ready todos, come last; if the broker couldn't list todos, the last group shows
+// the error instead.
 function renderQueue(root) {
   const q = state && state.queue;
   if (!q) return;
@@ -292,6 +325,11 @@ function renderQueue(root) {
   for (const g of GROUPS) {
     const mine = q.blocked.filter((b) => b.group === g.key);
     if (mine.length) groups.push(queueGroup(g.key, g.label, g.hint, mine.length, mine.map(queueTaskRow)));
+  }
+  const suggested = q.suggestions || [];
+  if (suggested.length) {
+    groups.push(queueGroup("done-suggested", "ai.Bix thinks these are done", "confirm or keep open",
+      suggested.length, suggested.map(suggestionRow), suggestionMsg));
   }
   const todos = q.todos || [];
   if (todos.length || q.todosError) groups.push(todoGroup(todos, q.todosError));
@@ -612,9 +650,9 @@ function renderView() {
 
 
 // ---------------------------------------------------------------- Todos
-// Every project's todo file (bix-infra/todos/<project>.md) as one list, from the broker
-// (DESIGN.md §12). Five states, each with its own shape as well as a word: 0 not ready,
-// 1 ready to start, 2 in progress, 3 done, 4 dismissed. The broker writes the files; this
+// Every project's todos as one list, from the broker's todo database (DESIGN.md §12). Five
+// states, each with its own shape as well as a word: 0 not ready,
+// 1 ready to start, 2 in progress, 3 done, 4 dismissed. The broker writes the database; this
 // page asks it for one change at a time, naming what it saw, and shows the broker's reason
 // when it refuses (a stale view, the usage limits, a project already busy).
 
@@ -748,7 +786,7 @@ function select(label, value, options, onChange) {
   return wrap;
 }
 
-// The kept todos by state (STATE_ORDER), then project, then their order in the file.
+// The kept todos by state (STATE_ORDER), then project, then the order they were added.
 function filtered() {
   const keep = (STATE_FILTERS.find((f) => f.value === todoFilter.state) || STATE_FILTERS[0]).keep;
   const rank = (s) => { const i = STATE_ORDER.indexOf(s); return i < 0 ? STATE_ORDER.length : i; };
@@ -866,7 +904,7 @@ function todoForm(t) {
     const v = (n) => form.elements[n].value;
     if (t) {
       todoWrite("todo_edit", {
-        project: t.project, todoId: t.id, expected: t.state, expectedText: t.text,
+        project: t.project, todoId: t.id, expectedUpdatedAt: t.updatedAt,
         text: v("text"), why: v("why"), notes: v("notes"),
       }, (r) => { location.hash = todoHash(t.project, r.todoId); });
     } else {
@@ -941,13 +979,15 @@ function renderTodoView(force) {
   }
   const t = findTodo(sel);
   if (!t) {
-    view.append(el("p", "v-muted", projectsData ? "That todo is gone; it may have been edited elsewhere." : "Loading…"));
+    view.append(el("p", "v-muted", projectsData ? "No such todo here." : "Loading…"));
     return;
   }
   const head = el("header", "v-head");
   head.append(el("h2", "v-title", t.text));
   if (t.more) head.append(el("p", "v-text todo-text", t.more));
-  head.append(joined([el("span", "mono", t.project), el("span", null, t.author), t.section ? el("span", null, t.section) : null]));
+  // Imported done items may have no date (doneAt null): then none is shown.
+  head.append(joined([el("span", "mono", t.project), el("span", null, t.author),
+    t.state === 3 && t.doneAt ? el("span", null, "done " + t.doneAt.slice(0, 10)) : null]));
   view.append(head);
   const status = el("p", "v-status");
   status.append(stateMark(t.state), el("span", null, TODO_STATES[t.state]));

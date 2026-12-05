@@ -6,17 +6,19 @@ import threading
 import pytest
 
 from broker import broker as B
+from broker import todos_db as DB
 
 TOKEN = "good"
 
 
 @pytest.fixture
 def broker(tmp_path):
-    todos = tmp_path / "todos"
-    todos.mkdir()
-    (todos / "jobs.md").write_text("- [0] Rotate the SECRET-PHRASE-4711 key\n")
+    db = tmp_path / "todos.db"
+    conn = DB.connect(db)
+    DB.add(conn, "jobs", "Rotate the SECRET-PHRASE-4711 key", DB.MATT)
+    conn.close()
     state = tmp_path / "state"
-    cfg = B.Settings(socket_path=state / "broker.sock", state_dir=state, aud="aud", team="team", todos_dir=todos)
+    cfg = B.Settings(socket_path=state / "broker.sock", state_dir=state, aud="aud", team="team", todos_db=db)
     return B.Broker(cfg, verify=lambda tok: tok == TOKEN)
 
 

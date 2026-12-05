@@ -2,7 +2,7 @@
 
     python3 -I broker/import_md.py --todos-dir DIR --db PATH [--dry-run]
 
-Items are read with todos.py's parser, so an item is exactly what the board shows today.
+Items are read with todos.py's parser (the old board's, kept read-only for this).
 Each keeps its id (the text hash, with any -n suffix) and its state; `[ ]` reads as 0 and
 `[x]` as 3. A done item's done_at comes from "completed YYYY-MM-DD" in its text, or from a
 `**Done:** YYYY-MM-DD` line under it. Every continuation line under an item that isn't the
@@ -113,7 +113,7 @@ def read_file(path: Path, at: str) -> FileReport:
     """Every line of one file accounted for: an item's, blank, a heading, or leftover."""
     project = path.stem
     rep = FileReport(project)
-    if not T.PROJECT.fullmatch(project):
+    if not DB.PROJECT.fullmatch(project):
         rep.problems.append(f"file name {path.name} is not a valid project name")
     text = path.read_text()
     lines = text.split("\n")
@@ -126,12 +126,12 @@ def read_file(path: Path, at: str) -> FileReport:
         extra = extras(lines[it.line + 1:it.end])
         body = it.text + ("\n" + it.more if it.more else "")
         notes = "\n".join([it.notes] + extra if it.notes else extra)
-        by = _raw_by(lines[it.line + 1:it.end]) or T.MATT   # as written: ai.Bix's model and date stay
+        by = _raw_by(lines[it.line + 1:it.end]) or DB.MATT   # as written: ai.Bix's model and date stay
         try:
-            fields = (T.multi_line(body, "text", T.MAX_TEXT, required=True),
-                      T.multi_line(it.why, "why", T.MAX_FIELD),
-                      T.multi_line(notes, "notes", T.MAX_FIELD))
-        except T.TodoError as e:
+            fields = (DB.multi_line(body, "text", DB.MAX_TEXT, required=True),
+                      DB.multi_line(it.why, "why", DB.MAX_FIELD),
+                      DB.multi_line(notes, "notes", DB.MAX_FIELD))
+        except DB.TodoError as e:
             rep.problems.append(f"{it.id} (line {it.line + 1}): {e}")
             continue
         rep.todos.append(DB.Todo(
@@ -239,7 +239,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     conn = DB.connect(args.db)
     try:
         n = DB.import_all(conn, [t for r in reports for t in r.todos])
-    except T.TodoError as e:
+    except DB.TodoError as e:
         print(f"not imported: {e}", file=sys.stderr)
         return 1
     finally:

@@ -247,7 +247,7 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
   content: ""; position: absolute; left: -1px; right: -1px; top: 3.75px; height: 1.5px;
   background: var(--bix-text-faint, #6c7086); transform: rotate(-45deg);
 }
-.tmark.s3::after, .imark.acknowledged::after {
+.tmark.s3::after, .imark.acknowledged::after, .gmark.done-suggested::after {
   content: ""; position: absolute; left: 3px; top: 0; width: 4px; height: 8px;
   border: solid var(--bix-text-faint, #6c7086); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
@@ -280,7 +280,8 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
 /* The "Needs you" queue, above the project cards (DESIGN.md §9c). One group per kind of
    ask, in a fixed order, each with its own shape as well as its label: hands-on a filled
    square, sign-off a hollow diamond, taste an upward triangle, question a ring with "?",
-   not-ready todos the dashed ring the Todos view uses for state 0. */
+   ai.Bix's done suggestions the Done tick, not-ready todos the dashed ring the Todos view
+   uses for state 0. */
 .queue .q-group + .q-group { margin-top: 0.9rem; }
 .q-row p, .q-row .meta { margin-left: 0; }   /* no status mark in a queue row: all of them need you */
 .q-head {
@@ -329,6 +330,8 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
   color: var(--bix-text-soft, #bac2de);
 }
 .gmark.todo { border: 1.5px dashed var(--bix-text-muted, #7f849c); border-radius: 50%; }
+/* ai.Bix's done suggestions: the Done tick, and the two buttons under the row's link. */
+.q-suggest > .actions { margin: 0.1rem 0 0.6rem; }
 
 /* Redirects: the box, then Matt's messages newest first, each with its state's shape
    (queued dashed ring, delivered half-filled ring, acknowledged tick) and its word. */

@@ -466,7 +466,8 @@ def session_prs(task: Dict[str, Any], entry: Optional[Dict[str, Any]],
 def queue_view(tasks: List[Dict[str, Any]], sorts: Dict[str, Dict[str, Any]],
                todos: Optional[BrokerList]) -> Dict[str, Any]:
     """The "Needs you" queue (DESIGN.md §9c): every task blocked on Matt, in the group
-    summarize.py sorted it into, and every not-ready todo. A task with no sort of its
+    summarize.py sorted it into, every todo ai.Bix thinks is done (waiting for Matt to agree),
+    and every not-ready todo. A task with no sort of its
     current needs text, or a failed one, is still listed: in "question", marked
     `unsorted` or `failed`, never dropped."""
     blocked = []
@@ -484,21 +485,29 @@ def queue_view(tasks: List[Dict[str, Any]], sorts: Dict[str, Dict[str, Any]],
         blocked.append({"id": t.get("id"), "name": t.get("name"), "needs": needs,
                         "since": t.get("lastActivityAt"), "group": group, "sort": sort, "error": error})
     blocked.sort(key=lambda b: b["since"] or 0)   # oldest wait first
-    out: Dict[str, Any] = {"blocked": blocked, "todos": None, "todosError": None}
+    out: Dict[str, Any] = {"blocked": blocked, "todos": None, "suggestions": None, "todosError": None}
     if todos is not None and todos.loaded:
         if todos.error:
             out["todosError"] = todos.error
         else:
-            items, errors = [], []
+            items, suggested, errors = [], [], []
             for p in todos.items:
                 name = p.get("name")
                 if p.get("error"):
                     errors.append(f"{name}: {str(p['error'])[:200]}")
                 for it in p.get("items") or []:
-                    if isinstance(it, dict) and it.get("state") == 0:
+                    if not isinstance(it, dict):
+                        continue
+                    if it.get("state") == 0:
                         items.append({"project": name, "id": it.get("id"), "text": it.get("text"),
                                       "author": it.get("author")})
+                    sug = it.get("suggestion")
+                    if isinstance(sug, dict):
+                        suggested.append({"project": name, "id": it.get("id"), "text": it.get("text"),
+                                          "suggestionId": sug.get("id"), "actor": sug.get("actor"),
+                                          "at": sug.get("at")})
             out["todos"] = items
+            out["suggestions"] = suggested
             out["todosError"] = "; ".join(errors) or None
     return out
 
@@ -546,9 +555,10 @@ def joined(base: Dict[str, Any], sessions: Dict[str, Dict[str, Any]],
 # What the page may ask the broker, and the request fields that go through. A new
 # broker action is added here and in the broker's own dispatch table.
 # `inbox` and `reviews` aren't here: the web asks for them itself, for what's on the board.
-BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs", "redirect", "review")
-BROKER_FIELDS = ("project", "todoId", "expected", "to", "expectedText", "text", "why", "notes", "sessionId",
-                 "pr")
+BROKER_ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "todo_suggestion_done",
+                  "todo_suggestion_keep", "prs", "redirect", "review")
+BROKER_FIELDS = ("project", "todoId", "expected", "to", "expectedUpdatedAt", "suggestionId", "text", "why",
+                 "notes", "sessionId", "pr")
 
 
 def broker_call(socket_path: str, req: Dict[str, Any]) -> Dict[str, Any]:
