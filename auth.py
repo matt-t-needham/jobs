@@ -26,8 +26,6 @@ def _jwks_client() -> jwt.PyJWKClient:
 def access_verified(request: Request) -> bool:
     """True only for a valid Access JWT for this app. The Host header and source
     IP are never trusted: tunnel and local requests both arrive via docker-proxy."""
-    if config.LOCAL_ONLY:
-        return True
     if not config.ACCESS_AUD:
         return False
     token = request.headers.get("cf-access-jwt-assertion", "")

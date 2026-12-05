@@ -2,10 +2,10 @@
 
 Jobs (jobs.bix.computer, port 3018): every running Claude Code task on this
 machine, grouped by project. `DESIGN.md` is the design (data sources, status
-rules, deployment shapes, broker §9a, summaries §9b–c, redirects §9d, reviews
-§9e, todos/tick §12). The same code runs on the work laptop as a single
-process, so nothing bix-specific goes in code: it lives in `config/bix.json`,
-compose and the unit.
+rules, deployment, broker §9a, summaries §9b–c, redirects §9d, reviews
+§9e, todos/tick §12). It runs on bix only: the host units `jobs-collector`
+and `jobs-broker`, the `jobs` container serving `web.py`, and cron jobs. Paths
+and the machine label live in `config/bix.json` and `config/broker.json`.
 
 ## Commands
 
@@ -22,8 +22,6 @@ compose and the unit.
   socket from the restart is invisible to it ("the broker isn't reachable").
 - One snapshot, without consuming hook events (safe while the unit runs):
   `python3 -I collector.py --config config/bix.json --once`.
-- Laptop (single process): a venv with `requirements.txt`, then
-  `JOBS_CONFIG=<config.json> LOCAL_ONLY=1 uvicorn web:main_app --factory --host 127.0.0.1 --port 3018`.
 - Todos from a terminal: `python3 -I broker/todos_cli.py list [--project P] [--all]`,
   `show ID`, `add PROJECT TEXT [--why] [--notes]`. Agents use `add_todo`/`list_todos`.
 - `status_mcp.py` is the user-level `jobs-status` MCP server. Re-register after

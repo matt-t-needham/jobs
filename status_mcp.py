@@ -371,7 +371,7 @@ def handle(msg: Dict[str, Any], ctx: Context) -> Optional[Dict[str, Any]]:
 
 def todo_settings() -> Dict[str, Optional[Path]]:
     """todosDb, todosExport and appsRoot from the broker's config, as the broker and tick
-    read them. A machine without todosDb (the laptop) gets no todo tools."""
+    read them. Without todosDb there are no todo tools."""
     default = Path(__file__).resolve().parent / "config" / "broker.json"
     path = Path(os.environ.get("JOBS_BROKER_CONFIG", str(default)))
     keys = {"db": "todosDb", "export": "todosExport", "apps": "appsRoot"}

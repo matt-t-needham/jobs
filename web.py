@@ -1,8 +1,7 @@
 """jobs server: serves the snapshot, pushes changes over SSE, and serves the UI.
 
-It never reads ~/.claude. In the split shape (bix) it follows the snapshot file
-the host collector writes; in the single-process shape it runs the collector in
-a thread. See DESIGN.md §3–4.
+It never reads ~/.claude: it follows the snapshot file the host collector
+writes. See DESIGN.md §3–4.
 """
 import asyncio
 import json
@@ -18,7 +17,6 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import auth
 import collector
@@ -132,15 +130,6 @@ def follow_file(store: Store, path: Path, interval: float = 1.0,
                 log.error("%s", msg)
                 problem = msg
         time.sleep(interval)
-
-
-def run_collector(store: Store, cfg_path: Path) -> None:
-    try:
-        cfg = collector.load_config(cfg_path)
-    except collector.ConfigError as e:
-        log.critical("collector config FAILED: %s", e)
-        return
-    collector.run_forever(cfg, store.set)
 
 
 async def event_stream(body: Callable[[], str], disconnected: Callable[[], Awaitable[bool]],
@@ -582,8 +571,6 @@ def broker_call(socket_path: str, req: Dict[str, Any]) -> Dict[str, Any]:
 
 def create_app(store: Store) -> FastAPI:
     app = FastAPI(title="jobs", docs_url=None, redoc_url=None, openapi_url=None)
-    if config.LOCAL_ONLY:
-        app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
     @app.middleware("http")
     async def headers(request: Request, call_next):
@@ -695,16 +682,10 @@ def create_app(store: Store) -> FastAPI:
 def main_app() -> FastAPI:
     setup_logging()
     store = Store()
-    if config.SNAPSHOT:
-        target, args, mode = follow_file, (store, Path(config.SNAPSHOT)), f"following {config.SNAPSHOT}"
-    elif config.COLLECTOR_CONFIG:
-        target, args, mode = run_collector, (store, Path(config.COLLECTOR_CONFIG)), "running the collector"
-    else:
-        raise SystemExit("set JOBS_SNAPSHOT (split) or JOBS_CONFIG (single process)")
-    if config.LOCAL_ONLY:
-        log.info("local-only: no Access check; serve on 127.0.0.1 only")
-    elif not config.ACCESS_AUD:
+    if not config.SNAPSHOT:
+        raise SystemExit("set JOBS_SNAPSHOT")
+    if not config.ACCESS_AUD:
         log.warning("ACCESS_AUD unset: every request is refused until it is set")
-    threading.Thread(target=target, args=args, daemon=True, name="source").start()
-    log.info("jobs server started, %s", mode)
+    threading.Thread(target=follow_file, args=(store, Path(config.SNAPSHOT)), daemon=True, name="source").start()
+    log.info("jobs server started, following %s", config.SNAPSHOT)
     return create_app(store)
