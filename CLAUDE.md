@@ -16,7 +16,10 @@ compose and the unit.
   restarts it). Edits to `collector.py` or `config/bix.json` need
   `sudo systemctl restart jobs-collector`.
 - Broker code changes: the unit runs `broker.py` from the main checkout, so
-  `sudo systemctl restart jobs-broker`, then `python3 -I broker/probe.py`.
+  `sudo systemctl restart jobs-broker`, wait a few seconds, then
+  `python3 -I broker/probe.py`. Then `docker compose restart jobs` from
+  `bix-infra/`: the container binds `broker.sock` as a single file, so a new
+  socket from the restart is invisible to it ("the broker isn't reachable").
 - One snapshot, without consuming hook events (safe while the unit runs):
   `python3 -I collector.py --config config/bix.json --once`.
 - Laptop (single process): a venv with `requirements.txt`, then
