@@ -21,6 +21,8 @@ compose and the unit.
   `python3 -I collector.py --config config/bix.json --once`.
 - Laptop (single process): a venv with `requirements.txt`, then
   `JOBS_CONFIG=<config.json> LOCAL_ONLY=1 uvicorn web:main_app --factory --host 127.0.0.1 --port 3018`.
+- Todos from a terminal: `python3 -I broker/todos_cli.py list [--project P] [--all]`,
+  `show ID`, `add PROJECT TEXT [--why] [--notes]`. Agents use `add_todo`/`list_todos`.
 - `status_mcp.py` is the user-level `jobs-status` MCP server. Re-register after
   moving the checkout: `claude mcp add --scope user jobs-status -- python3 -I <path>/status_mcp.py`.
 
@@ -75,10 +77,19 @@ compose and the unit.
   `sourceHash` == the task's `contextHash`; otherwise show the error, old text
   only under "out of date".
 - **Host-only state is never mounted.** `~/jobs/broker/` (audit log beside the
-  socket), `~/jobs/inbox/` (Matt's redirect text) and `~/jobs/reviews/` are
-  touched only by host processes running as matt. A container gets
+  socket), `~/jobs/inbox/` (Matt's redirect text), `~/jobs/reviews/` and
+  `~/jobs/todos.db` are touched only by host processes running as matt. (The todo
+  inbox and export under `~/jobs/todos/` are ai-router's two exceptions.) A container gets
   `broker.sock` alone, bind-mounted as a file, and sees the rest only through
   broker actions.
+- **Todos live in `~/jobs/todos.db`** (`broker/todos_db.py`, DESIGN.md §12), not in
+  markdown and not in git. Every write goes through `todos_db` and is followed by
+  `export_json`; a schema change is a new entry in `MIGRATIONS`, never an edit of an old one.
+- **The todo inbox is a security boundary.** `~/jobs/todos/inbox/` is rw in ai-router;
+  `broker/todos_inbox.py` runs as matt and treats every file as hostile (O_NOFOLLOW,
+  one link, 64 KiB, strict v1 keys). Don't loosen it, and never give a container the
+  database or `export/` write access. ai.Bix can add state-0 items and suggest "done";
+  nothing more.
 - **The inbox is the spool's sibling:** hook.py derives it from `--spool`, so
   moving the spool moves where hooks look.
 - **Jobs is not a chat client.** The Open view (chat, transcript history, tool

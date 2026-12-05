@@ -104,7 +104,7 @@ restarts and reinstalls. One PR per piece (piece 3 also needs one PR each in `bi
 - Findings appear on the card as returned; nothing is fixed automatically. At most one
   review per PR: once reviewed, the button is disabled for it.
 
-## Out of scope (recorded in `bix-infra/todos/jobs.md`)
+## Out of scope (recorded as jobs todos)
 
 Hold-up metrics (DESIGN §11), the usage-limits panel, the laptop instance (broker features
 simply don't appear without a broker), cloud sessions, the main agent routing requests,

@@ -1,16 +1,20 @@
-"""Project todos in SQLite (DESIGN.md §12). Not wired in yet: the broker, tick and
-status_mcp still use todos.py, the markdown files. import_md.py moves the files in.
+"""Project todos in SQLite (DESIGN.md §12): the one store the broker, the tick,
+status_mcp and todos_cli read and write. ai.Bix never opens it: it drops suggestions in an
+inbox (todos_inbox.py) and reads the JSON export this module writes after every change.
 
-One row per todo. The state numbers, allowed moves, project names and length limits are
-todos.py's, imported from there so the two can't disagree. An id is 10 hex characters,
-random at creation, and never changes: an edit keeps it. Items imported from the markdown
-keep their text-hash id, so old links and `todo-<id>` branches still resolve.
+One row per todo. An id is 10 hex characters, random at creation, and never changes: an
+edit keeps it. Items imported from the old markdown files keep their text-hash id (with
+any `-n` suffix), so old links and `todo-<id>` branches still resolve.
 
-Writes are compare-and-set, as in todos.py: set_state names the state the caller saw, edit
-names the `updated_at` it saw, and a stale view is refused with a TodoError. Every write
-runs inside BEGIN IMMEDIATE, so SQLite's lock stands in for the todos directory's flock.
-There is no history: `updated_at` and `updated_by` record the last change. A refusal's
-message never quotes a todo's text, so it can go in the audit log.
+Writes are compare-and-set: set_state names the state the caller saw, edit names the
+`updated_at` it saw, and a stale view is refused with a TodoError. Every write runs inside
+BEGIN IMMEDIATE, so SQLite's lock is the only lock. There is no history: `updated_at` and
+`updated_by` record the last change. A refusal's message never quotes a todo's text, so it
+can go in the audit log.
+
+Suggestions (schema 2) are ai.Bix's "I think this is done" for one todo, waiting for Matt
+in the jobs queue. One stands only while its todo is still in the state ai.Bix saw: any
+state change deletes the todo's suggestions in the same transaction.
 
 Stdlib only, run under `python3 -I` like the rest of broker/.
 """
@@ -18,16 +22,56 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Iterator, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional
 
-from broker.todos import (ALLOWED_MOVES, MAX_FIELD, MAX_TEXT, PROJECT, STATES, TodoError,
-                          author_of, multi_line)
+STATES = {0: "not ready", 1: "ready to start", 2: "in progress", 3: "done", 4: "dismissed"}
+# 0/1/2 -> 3 is Mark complete and 0/1/2 -> 4 Dismiss, both from the board; 4 -> 0 restores.
+ALLOWED_MOVES = {(0, 1), (1, 0), (1, 2), (2, 1), (2, 3), (0, 3), (1, 3), (0, 4), (1, 4), (2, 4), (4, 0)}
+PROJECT = re.compile(r"[a-z0-9_-]{1,64}")
+TODO_ID = re.compile(r"[0-9a-f]{10}(?:-[0-9]+)?")
+# Line breaks other than \n that some readers split on (str.splitlines): made \n first.
+BREAKS = re.compile(r"\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
+AGENT_BY = re.compile(r"agent:[A-Za-z0-9_.-]{1,64}/\S.{0,119}")
+MATT = "Matt"
+MAX_TEXT = 4000
+MAX_FIELD = 10000
+
+
+class TodoError(ValueError):
+    """A refusal the caller can show: a stale view, an unknown item, or a move not allowed.
+    Its message never quotes the todo's text, so it can go in the audit log."""
+
+
+def author_of(by: Optional[str]) -> str:
+    """The author a By value names: `ai.Bix`, `agent:<project>/<session>`, else Matt."""
+    v = (by or "").strip()
+    if v.startswith("ai.Bix") and (len(v) == 6 or v[6] in " (,"):
+        return "ai.Bix"   # ai.Bix may add its model and date after the name
+    if AGENT_BY.fullmatch(v):
+        return v
+    return MATT
+
+
+def multi_line(value: object, field: str, limit: int, required: bool = False) -> str:
+    """A field as typed, made safe to store: any line break becomes \\n, each line loses its
+    trailing whitespace, and leading and trailing blank lines go. Takes any request value:
+    a non-string is refused here."""
+    if value is not None and not isinstance(value, str):
+        raise TodoError(f"{field} must be a string")
+    v = "\n".join(ln.rstrip() for ln in BREAKS.sub("\n", value or "").split("\n")).strip()
+    if required and not v:
+        raise TodoError(f"{field} is required")
+    if len(v) > limit:
+        raise TodoError(f"{field} is {len(v)} characters; the limit is {limit}")
+    return v
+
 
 SOURCES = ("matt", "agent", "ai.bix")
 OPEN_STATES = (0, 1, 2)
@@ -51,6 +95,18 @@ MIGRATIONS: List[List[str]] = [
             done_at TEXT
         )""",
         "CREATE INDEX todos_project_state ON todos (project, state)",
+    ],
+    [
+        # ai.Bix's "I think this is done", waiting for Matt. One per todo and kind.
+        """CREATE TABLE suggestions (
+            id INTEGER PRIMARY KEY,
+            todo_id TEXT NOT NULL REFERENCES todos (id),
+            kind TEXT NOT NULL CHECK (kind IN ('complete')),
+            seen_state INTEGER NOT NULL CHECK (seen_state IN (0, 1)),
+            actor TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (todo_id, kind)
+        )""",
     ],
 ]
 COLUMNS = ("id", "project", "state", "text", "why", "notes", "by", "source",
@@ -151,6 +207,11 @@ def get(conn: sqlite3.Connection, todo_id: str) -> Todo:
     return _get(conn, todo_id)
 
 
+def projects(conn: sqlite3.Connection) -> List[str]:
+    """Every project that has a todo, in any state."""
+    return [r[0] for r in conn.execute("SELECT DISTINCT project FROM todos ORDER BY project")]
+
+
 def list_todos(conn: sqlite3.Connection, project: Optional[str] = None,
                open_only: bool = True) -> List[Todo]:
     """Todos in the order they were added (imported ones in file order), optionally one
@@ -204,10 +265,33 @@ def set_state(conn: sqlite3.Connection, todo_id: str, expected_state: int, new_s
                             f"{STATES[expected_state]!r}; reload and try again")
         if (expected_state, new_state) not in ALLOWED_MOVES:
             raise TodoError(f"a todo can't go from {STATES[expected_state]} to {STATES[new_state]}")
-        at = now()
-        done_at = at if new_state == 3 else None
-        conn.execute("UPDATE todos SET state = ?, updated_at = ?, updated_by = ?, done_at = ?"
-                     " WHERE id = ?", (new_state, at, by, done_at, todo_id))
+        _move(conn, todo_id, new_state, by)
+        return _get(conn, todo_id)
+
+
+def _move(conn: sqlite3.Connection, todo_id: str, new_state: int, by: str) -> None:
+    """The state change itself, inside the caller's transaction. A suggestion is about the
+    state ai.Bix saw, so the todo's suggestions go with it."""
+    at = now()
+    conn.execute("UPDATE todos SET state = ?, updated_at = ?, updated_by = ?, done_at = ?"
+                 " WHERE id = ?", (new_state, at, by, at if new_state == 3 else None, todo_id))
+    conn.execute("DELETE FROM suggestions WHERE todo_id = ?", (todo_id,))
+
+
+def start(conn: sqlite3.Connection, todo_id: str, project: str, by: str) -> Todo:
+    """Claim a ready todo for an agent (1 -> 2), refusing if the project already has one in
+    progress. The check and the move are one transaction, so two starters can't both win."""
+    by = _by(by)
+    with _write(conn):
+        todo = _get(conn, todo_id)
+        if todo.project != project:
+            raise TodoError("no such todo in that project; reload and try again")
+        if conn.execute("SELECT 1 FROM todos WHERE project = ? AND state = 2 LIMIT 1",
+                        (project,)).fetchone():
+            raise TodoError(f"{project} already has an item in progress")
+        if todo.state != 1:
+            raise TodoError(f"that todo is {STATES[todo.state]}, not ready to start")
+        _move(conn, todo_id, 2, by)
         return _get(conn, todo_id)
 
 
@@ -226,6 +310,64 @@ def edit(conn: sqlite3.Connection, todo_id: str, expected_updated_at: str, by: s
         conn.execute("UPDATE todos SET text = ?, why = ?, notes = ?, updated_at = ?,"
                      " updated_by = ? WHERE id = ?", (text, why, notes, now(), by, todo_id))
         return _get(conn, todo_id)
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    id: int
+    todo_id: str
+    kind: str
+    seen_state: int
+    actor: str
+    created_at: str
+
+
+def suggest_complete(conn: sqlite3.Connection, todo_id: str, seen_state: int, actor: str) -> None:
+    """Record that `actor` thinks a todo is done. Only a todo still in the state it saw, and
+    only state 0 or 1 (in progress belongs to an agent). It never changes the todo. A second
+    suggestion for the same todo is folded into the first."""
+    with _write(conn):
+        todo = _get(conn, todo_id)
+        if seen_state not in (0, 1) or todo.state != seen_state:
+            raise TodoError("only a todo still not ready or ready to start can be suggested done")
+        conn.execute("INSERT OR IGNORE INTO suggestions (todo_id, kind, seen_state, actor, created_at)"
+                     " VALUES (?, 'complete', ?, ?, ?)", (todo_id, seen_state, actor, now()))
+
+
+def suggestions(conn: sqlite3.Connection) -> Dict[str, Suggestion]:
+    """Each todo's open suggestion, by todo id."""
+    rows = conn.execute("SELECT * FROM suggestions ORDER BY id")
+    return {r["todo_id"]: Suggestion(**{k: r[k] for k in r.keys()}) for r in rows}
+
+
+def _suggestion(conn: sqlite3.Connection, suggestion_id: int) -> Suggestion:
+    row = conn.execute("SELECT * FROM suggestions WHERE id = ?", (suggestion_id,)).fetchone()
+    if row is None:
+        raise TodoError("no such suggestion; it may have been answered already")
+    return Suggestion(**{k: row[k] for k in row.keys()})
+
+
+def accept_suggestion(conn: sqlite3.Connection, suggestion_id: int, by: str) -> Todo:
+    """Matt agrees the todo is done: seen_state -> 3, compare-and-set on the state ai.Bix saw
+    and within ALLOWED_MOVES. The suggestion goes either way."""
+    by = _by(by)
+    with _write(conn):
+        sug = _suggestion(conn, suggestion_id)
+        todo = _get(conn, sug.todo_id)
+        if todo.state != sug.seen_state:
+            raise TodoError(f"that todo is {STATES[todo.state]} now, not {STATES[sug.seen_state]}"
+                            " as ai.Bix saw it; reload and try again")
+        if (sug.seen_state, 3) not in ALLOWED_MOVES:
+            raise TodoError(f"a todo can't go from {STATES[sug.seen_state]} to done")
+        _move(conn, todo.id, 3, by)   # deletes the suggestion too
+        return _get(conn, todo.id)
+
+
+def dismiss_suggestion(conn: sqlite3.Connection, suggestion_id: int) -> None:
+    """Matt keeps the todo open: the suggestion goes, the todo stays as it is."""
+    with _write(conn):
+        _suggestion(conn, suggestion_id)
+        conn.execute("DELETE FROM suggestions WHERE id = ?", (suggestion_id,))
 
 
 def import_all(conn: sqlite3.Connection, todos: Iterable[Todo]) -> int:

@@ -1,6 +1,7 @@
-# jobs broker: Jobs' one path for writing to the host (DESIGN.md §9a). Today it
-# moves todos (editing and committing bix-infra/todos) and lists PRs with gh;
-# later pieces add redirects and starting sessions, which is why it runs as matt.
+# jobs broker: Jobs' one path for writing to the host (DESIGN.md §9a). It
+# writes todos (~/jobs/todos.db and its export), ingests ai.Bix's todo inbox,
+# lists PRs with gh, queues redirects and starts agents and reviews, which is
+# why it runs as matt.
 # Its protection is the front door: one unix socket, no TCP listener, and an
 # Access JWT checked on every action.
 # Installed by ../install-broker.sh (copied, not symlinked). Not enabled until

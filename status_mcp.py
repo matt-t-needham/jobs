@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""jobs status-card server: two MCP tools, report_status and add_todo.
+"""jobs status-card server: three MCP tools, report_status, add_todo and list_todos.
 
 Claude Code starts this as a stdio MCP server, registered at user level. The
 session it acts for is the one whose pid is this process's parent
@@ -10,10 +10,12 @@ session it acts for is the one whose pid is this process's parent
   hook.py delivered as acknowledged, in ~/jobs/inbox/<sessionId>.jsonl (DESIGN.md §9d);
   an ack alone leaves the card untouched. `ready_for_review: true` offers Matt a fresh-eyes
   review of the session's PR on the board (DESIGN.md §9e).
-- add_todo: appends a not-ready item (state 0) to ## Pending of
-  <todosDir>/<project>.md, By `agent:<project>/<session name>`, under the todos lock, and
-  commits it as the broker does (DESIGN.md §12). todosDir and todosRepo come from
-  config/broker.json (JOBS_BROKER_CONFIG); without them the tool refuses.
+- add_todo: adds a not-ready todo (state 0) to todos.db, source `agent`, by
+  `agent:<project>/<session name>`, then rewrites the export (DESIGN.md §12).
+- list_todos: the open todos (or all, with include_done), optionally one project's: id,
+  project, state, text and a shortened why. Notes stay out.
+todosDb, todosExport and appsRoot come from config/broker.json (JOBS_BROKER_CONFIG);
+without todosDb both todo tools refuse.
 
 Stdlib only, Python 3.9 syntax, run with `python3 -I status_mcp.py`; it imports the
 broker's stdlib-only todo module from its own checkout, as tick.py does. Messages are
@@ -24,13 +26,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I leaves the script dir out
-from broker import todos as TODOS  # noqa: E402
+from broker import todos_db as DB  # noqa: E402
 import inbox as INBOX  # noqa: E402
 
 PROTOCOL = "2024-11-05"
@@ -99,11 +102,11 @@ TOOL = {
 ADD_TODO = {
     "name": "add_todo",
     "description": (
-        "Add a todo to a project's list (bix-infra/todos/<project>.md) for Matt to look at. "
+        "Add a todo to a project's list (the jobs todo database) for Matt to look at. "
         "It is written as not ready, with this session as its author; Matt marks it ready on "
         "the jobs board before anyone starts it. Use it for follow-ups and ideas outside the "
-        "current task, instead of editing the todo files by hand. project is the todo file's "
-        "name without .md (lowercase letters, digits, - and _), e.g. 'jobs' or 'infra'."
+        "current task. project is the project's todo name (lowercase letters, digits, - and _), "
+        "e.g. 'jobs' or 'infra'; list_todos shows the names in use."
     ),
     "inputSchema": {
         "type": "object",
@@ -116,7 +119,22 @@ ADD_TODO = {
         "required": ["project", "text"],
     },
 }
-RESERVED_PROJECTS = {"all", "guide"}   # ALL.md is generated; GUIDE.md is the spec
+LIST_TODOS = {
+    "name": "list_todos",
+    "description": (
+        "List project todos from the jobs todo database: id, project, state (0 not ready, "
+        "1 ready to start, 2 in progress, 3 done, 4 dismissed), text and why (shortened). "
+        "Open todos (states 0-2) only, unless include_done is true. Read-only."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "project": {"type": "string", "description": "Only this project's todos (optional)."},
+            "include_done": {"type": "boolean", "description": "Also list done and dismissed todos."},
+        },
+    },
+}
+MAX_LIST_WHY = 300
 
 
 class CardError(ValueError):
@@ -220,15 +238,15 @@ def write_card(cards_dir: Path, sid: str, card: Dict[str, Any], now_ms: int) -> 
 class Context:
     def __init__(self, sessions_dir: Path, cards_dir: Path, ppid: int,
                  clock: Callable[[], int] = lambda: int(time.time() * 1000),
-                 todos_dir: Optional[Path] = None, todos_repo: Optional[Path] = None,
+                 todos_db: Optional[Path] = None, todos_export: Optional[Path] = None,
                  apps_root: Optional[Path] = None, inbox_dir: Optional[Path] = None) -> None:
         self.inbox_dir = inbox_dir if inbox_dir is not None else INBOX.default_dir()
         self.sessions_dir = sessions_dir
         self.cards_dir = cards_dir
         self.ppid = ppid
         self.clock = clock
-        self.todos_dir = todos_dir      # None: add_todo refuses (no broker config here)
-        self.todos_repo = todos_repo    # None: written but not committed
+        self.todos_db = todos_db          # None: the todo tools refuse (no broker config here)
+        self.todos_export = todos_export  # None: written, no export
         self.apps_root = apps_root      # where a session's project folder is found
 
 
@@ -236,39 +254,64 @@ def _text_result(text: str, error: bool = False) -> Dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": error}
 
 
+def _todos_db(ctx: Context) -> Path:
+    if ctx.todos_db is None:
+        raise CardError("todos are off on this machine: config/broker.json has no todosDb")
+    return ctx.todos_db
+
+
 def add_todo(args: Any, ctx: Context) -> Dict[str, Any]:
     if not isinstance(args, dict):
         raise CardError("arguments must be an object")
     project = args.get("project")
-    if not isinstance(project, str) or not TODOS.PROJECT.fullmatch(project) or project in RESERVED_PROJECTS:
-        raise CardError("project must be a todo file's name without .md: lowercase letters, digits, - and _ "
-                        "(not all or guide)")
-    if ctx.todos_dir is None or not ctx.todos_dir.is_dir():
-        raise CardError("no todos directory is configured on this machine")
+    if not isinstance(project, str) or not DB.PROJECT.fullmatch(project):
+        raise CardError("project must be lowercase letters, digits, - and _ (1-64 of them)")
+    db = _todos_db(ctx)
     by = author_for(session_file(ctx.sessions_dir, ctx.ppid), ctx.apps_root)
-    path = ctx.todos_dir / f"{project}.md"
-    if path.is_symlink():
-        raise CardError(f"{project}.md is a symlink; refusing to write through it")
-    with TODOS.locked(ctx.todos_dir):
-        text = path.read_text() if path.exists() else TODOS.skeleton(project)
+    conn = DB.connect(db)
+    try:
         try:
-            updated, _ = TODOS.add_item(text, args.get("text"), by, args.get("why"), args.get("notes"))
-        except TODOS.TodoError as e:
+            DB.add(conn, project, args.get("text"), by, args.get("why"), args.get("notes"),
+                   source="agent")
+        except DB.TodoError as e:
             raise CardError(str(e))
-        TODOS.write_atomic(path, updated)
-        if ctx.todos_repo is not None:
+        if ctx.todos_export is not None:
             try:
-                TODOS.commit_file(ctx.todos_repo, path, f"todos: {project} + new item")
-            except TODOS.CommitError as e:
-                print(f"status_mcp: add_todo commit FAILED: {e}", file=sys.stderr, flush=True)
-                return _text_result(f"Added to {project}.md, but not committed: {e}", error=True)
-    return _text_result(f"Added to {project}.md as not ready; Matt marks it ready on the board.")
+                DB.export_json(conn, ctx.todos_export)
+            except OSError as e:
+                print(f"status_mcp: todos export FAILED: {e.strerror}", file=sys.stderr, flush=True)
+                return _text_result(f"Added to {project}, but the export failed: {e.strerror}", error=True)
+    finally:
+        conn.close()
+    return _text_result(f"Added to {project} as not ready; Matt marks it ready on the board.")
+
+
+def list_todos(args: Any, ctx: Context) -> Dict[str, Any]:
+    if not isinstance(args, dict):
+        raise CardError("arguments must be an object")
+    project = args.get("project")
+    if project is not None and (not isinstance(project, str) or not DB.PROJECT.fullmatch(project)):
+        raise CardError("project must be lowercase letters, digits, - and _ (1-64 of them)")
+    include_done = args.get("include_done", False)
+    if not isinstance(include_done, bool):
+        raise CardError("include_done must be a boolean")
+    conn = DB.connect(_todos_db(ctx))
+    try:
+        todos = DB.list_todos(conn, project, open_only=not include_done)
+    finally:
+        conn.close()
+    out = [{"id": t.id, "project": t.project, "state": t.state, "text": t.text,
+            "why": t.why if len(t.why) <= MAX_LIST_WHY else t.why[:MAX_LIST_WHY] + "…"}
+           for t in todos]
+    return _text_result(json.dumps(out, ensure_ascii=False))
 
 
 def call_tool(params: Dict[str, Any], ctx: Context) -> Dict[str, Any]:
     name = params.get("name")
     if name == ADD_TODO["name"]:
         return add_todo(params.get("arguments") or {}, ctx)
+    if name == LIST_TODOS["name"]:
+        return list_todos(params.get("arguments") or {}, ctx)
     if name != TOOL["name"]:
         raise CardError(f"unknown tool {name!r}")
     args = params.get("arguments") or {}
@@ -314,7 +357,7 @@ def handle(msg: Dict[str, Any], ctx: Context) -> Optional[Dict[str, Any]]:
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [TOOL, ADD_TODO]}
+        result = {"tools": [TOOL, ADD_TODO, LIST_TODOS]}
     elif method == "tools/call":
         try:
             result = call_tool(msg.get("params") or {}, ctx)
@@ -326,34 +369,36 @@ def handle(msg: Dict[str, Any], ctx: Context) -> Optional[Dict[str, Any]]:
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
-def todo_settings() -> Tuple[Optional[Path], Optional[Path]]:
-    """todosDir and todosRepo from the broker's config, as the broker and tick read them.
-    A machine without them (the laptop) gets no add_todo writes."""
+def todo_settings() -> Dict[str, Optional[Path]]:
+    """todosDb, todosExport and appsRoot from the broker's config, as the broker and tick
+    read them. A machine without todosDb (the laptop) gets no todo tools."""
     default = Path(__file__).resolve().parent / "config" / "broker.json"
     path = Path(os.environ.get("JOBS_BROKER_CONFIG", str(default)))
+    keys = {"db": "todosDb", "export": "todosExport", "apps": "appsRoot"}
     try:
         raw = json.loads(path.read_text())
     except FileNotFoundError:
-        return None, None
+        return {k: None for k in keys}
     except (OSError, ValueError) as e:
-        print(f"status_mcp: broker config unreadable, add_todo is off: {e.__class__.__name__}",
+        print(f"status_mcp: broker config unreadable, the todo tools are off: {e.__class__.__name__}",
               file=sys.stderr, flush=True)
-        return None, None
-    d, r = raw.get("todosDir"), raw.get("todosRepo")
-    return (Path(os.path.expanduser(d)) if isinstance(d, str) and d else None,
-            Path(os.path.expanduser(r)) if isinstance(r, str) and r else None)
+        return {k: None for k in keys}
+    out: Dict[str, Optional[Path]] = {}
+    for k, key in keys.items():
+        v = raw.get(key) if isinstance(raw, dict) else None
+        out[k] = Path(os.path.expanduser(v)) if isinstance(v, str) and v else None
+    return out
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     home = Path(os.path.expanduser("~"))
-    todos_dir, todos_repo = todo_settings()
+    todo = todo_settings()
     ctx = Context(
         sessions_dir=home / ".claude" / "sessions",
         cards_dir=Path(os.environ.get("JOBS_CARDS", str(home / "jobs" / "cards"))),
         ppid=os.getppid(),
-        todos_dir=todos_dir, todos_repo=todos_repo,
-        # The apps tree holds the todos checkout: ~/apps/bix-infra -> ~/apps.
-        apps_root=todos_repo.parent if todos_repo is not None else None,
+        todos_db=todo["db"], todos_export=todo["export"],
+        apps_root=todo["apps"],   # where a session's project folder is found, for By
     )
     for line in sys.stdin:
         if not line.strip():
@@ -367,10 +412,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             continue
         try:
             resp = handle(msg, ctx)
-        except OSError as e:
-            print(f"status_mcp: write FAILED: {e.strerror}", file=sys.stderr, flush=True)
+        except (OSError, sqlite3.Error) as e:
+            why = e.strerror if isinstance(e, OSError) else f"database error ({e.__class__.__name__})"
+            print(f"status_mcp: write FAILED: {why}", file=sys.stderr, flush=True)
             resp = {"jsonrpc": "2.0", "id": msg.get("id"),
-                    "result": _text_result(f"Could not write: {e.strerror}", error=True)}
+                    "result": _text_result(f"Could not write: {why}", error=True)}
         if resp is not None:
             sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
             sys.stdout.flush()

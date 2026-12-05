@@ -64,7 +64,7 @@ def test_protocol_answers_initialize_and_lists_the_tools(ctx):
     init = handle({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}, ctx)
     assert init["result"]["serverInfo"]["name"] == "jobs-status"
     tools = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, ctx)["result"]["tools"]
-    assert [t["name"] for t in tools] == ["report_status", "add_todo"]
+    assert [t["name"] for t in tools] == ["report_status", "add_todo", "list_todos"]
 
 
 def test_notifications_get_no_reply_and_unknown_methods_get_an_error(ctx):
@@ -75,28 +75,41 @@ def test_notifications_get_no_reply_and_unknown_methods_get_an_error(ctx):
 
 def test_add_todo_always_writes_not_ready_with_the_calling_sessions_author(tmp_path):
     apps = tmp_path / "apps"
-    todos = apps / "bix-infra" / "todos"
-    todos.mkdir(parents=True)
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     (sessions / f"{PARENT}.json").write_text(json.dumps({
         "pid": PARENT, "sessionId": "abc-123", "name": "fix roster sync",
         "cwd": str(apps / "jobs" / ".claude" / "worktrees" / "p3")}))
-    ctx = Context(sessions, tmp_path, PARENT, todos_dir=todos, apps_root=apps)
-    # A caller can't choose the state or the author: neither is a field the tool reads.
+    db, export = tmp_path / "todos.db", tmp_path / "export" / "todos.json"
+    ctx = Context(sessions, tmp_path, PARENT, todos_db=db, todos_export=export, apps_root=apps)
+    # A caller can't choose the state, the author or the source: no field the tool reads.
     result = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "add_todo", "arguments": {"project": "infra", "text": "Rotate logs", "why": "disk",
-                                           "state": 1, "by": "Matt"}}}, ctx)["result"]
+                                           "state": 1, "by": "Matt", "source": "matt"}}}, ctx)["result"]
     assert result["isError"] is False
-    [item] = status_mcp.TODOS.read_project(todos / "infra.md")
-    assert (item.state, item.text, item.why, item.section) == (0, "Rotate logs", "disk", "Pending")
-    assert item.author == "agent:jobs/fix roster sync"
+    conn = status_mcp.DB.connect(db)
+    [item] = status_mcp.DB.list_todos(conn)
+    conn.close()
+    assert (item.project, item.state, item.text, item.why) == ("infra", 0, "Rotate logs", "disk")
+    assert (item.by, item.source) == ("agent:jobs/fix roster sync", "agent")
+    assert json.loads(export.read_text())["todos"][0]["id"] == item.id
+    listed = handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "list_todos", "arguments": {"project": "infra"}}}, ctx)["result"]
+    assert json.loads(listed["content"][0]["text"]) == [
+        {"id": item.id, "project": "infra", "state": 0, "text": "Rotate logs", "why": "disk"}]
 
 
-@pytest.mark.parametrize("project", ["../etc", "GUIDE", "all", "Jobs", ""])
+@pytest.mark.parametrize("tool", ["add_todo", "list_todos"])
+def test_the_todo_tools_refuse_without_a_database(ctx, tool):
+    result = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": tool, "arguments": {"project": "jobs", "text": "x"}}}, ctx)["result"]
+    assert result["isError"] is True and "todosDb" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("project", ["../etc", "Jobs", ""])
 def test_add_todo_refuses_unsafe_project_names(tmp_path, ctx, project):
-    ctx.todos_dir = tmp_path
+    ctx.todos_db = tmp_path / "todos.db"
     result = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "add_todo", "arguments": {"project": project, "text": "x"}}}, ctx)["result"]
     assert result["isError"] is True
-    assert not list(tmp_path.glob("*.md"))
+    assert not ctx.todos_db.exists()

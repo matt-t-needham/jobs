@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from broker import tick as TICK
-from broker import todos as TODOS
+from broker import todos_db as DB
 
 PROJECTS = ["alpha", "bravo", "charlie", "delta"]
 NIGHT = datetime(2026, 11, 19, 22, 30, tzinfo=TICK.LOCAL_TZ)   # a cron run inside the night
@@ -21,7 +21,8 @@ def git(cwd, *args):
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    """Four projects with one ready-to-start todo each, real git remotes and clones, and a fake agent."""
+    """Four projects with one ready-to-start todo each, real git remotes and clones (the agent's
+    worktree is branched from origin), and a fake agent."""
     monkeypatch.setenv("GIT_AUTHOR_NAME", "t")
     monkeypatch.setenv("GIT_AUTHOR_EMAIL", "t@example.invalid")
     monkeypatch.setenv("GIT_COMMITTER_NAME", "t")
@@ -41,27 +42,24 @@ def world(tmp_path, monkeypatch):
         return clone
 
     folders = {p: repo_with_remote(p) for p in PROJECTS}
-    todos_origin = tmp_path / "todos-origin.git"
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(todos_origin)], check=True)
-    todos_repo = tmp_path / "todos-repo"
-    subprocess.run(["git", "clone", "-q", str(todos_origin), str(todos_repo)], check=True)
-    (todos_repo / "todos").mkdir()
+    (tmp_path / "inbox").mkdir()
+    db = tmp_path / "todos.db"
+    conn = DB.connect(db)
     for p in PROJECTS:
-        (todos_repo / "todos" / f"{p}.md").write_text(f"## Pending\n- [1] Todo for {p}\n")
-    git(todos_repo, "add", "todos")
-    git(todos_repo, "commit", "-q", "-m", "todos")
-    git(todos_repo, "push", "-q", "origin", "main")
+        DB.set_state(conn, DB.add(conn, p, f"Todo for {p}", DB.MATT).id, 0, 1, DB.MATT)
 
     fake = tmp_path / "fake-claude"
     fake.write_text("#!/bin/sh\nsleep 30\n")  # a live agent for the length of the test
     fake.chmod(0o755)
     cfg = tmp_path / "broker.json"
     cfg.write_text(json.dumps({
-        "todosDir": str(todos_repo / "todos"), "todosRepo": str(todos_repo),
+        "todosDb": str(db), "todosInbox": str(tmp_path / "inbox"),
+        "todosExport": str(tmp_path / "export" / "todos.json"),
         "stateDir": str(tmp_path / "state"), "claudeBin": str(fake),
         "repos": {}, "projectDirs": {p: str(folders[p]) for p in PROJECTS},
     }))
-    yield {"cfg": cfg, "todos_repo": todos_repo, "state": tmp_path / "state"}
+    yield {"cfg": cfg, "conn": conn, "tmp": tmp_path, "state": tmp_path / "state"}
+    conn.close()
     agents = tmp_path / "state" / "agents.json"
     if agents.exists():
         for entry in json.loads(agents.read_text()).values():
@@ -77,19 +75,47 @@ def run_tick(world, usage=OPEN_AT_NIGHT, now=NIGHT):
     return TICK.main(["--config", str(world["cfg"])], usage=lambda: usage, now=now)
 
 
+def states(world):
+    return {t.id: t.state for t in DB.list_todos(world["conn"], open_only=False)}
+
+
 def test_a_tick_starts_three_projects_and_records_the_moves(world):
     assert run_tick(world) == 0
-    todos_dir = world["todos_repo"] / "todos"
-    states = {p: TODOS.read_project(todos_dir / f"{p}.md")[0].state for p in PROJECTS}
-    assert sorted(states.values()) == [1, 2, 2, 2]
-    started = [p for p, s in states.items() if s == 2]
-    log = git(world["todos_repo"], "log", "--format=%s").splitlines()
-    assert sorted(log[:3]) == sorted(f"todos: {p} -> in progress" for p in started)
+    todos = {t.id: t for t in DB.list_todos(world["conn"])}
+    assert sorted(t.state for t in todos.values()) == [1, 2, 2, 2]
     agents = json.loads((world["state"] / "agents.json").read_text())
-    assert len(agents) == 3
+    assert sorted(agents) == sorted(f"todo-{i}" for i, t in todos.items() if t.state == 2)
     for entry in agents.values():
         assert Path(entry["worktree"]).is_dir()
-        assert entry["branch"].startswith("todo-")
+    exported = json.loads((world["tmp"] / "export" / "todos.json").read_text())["todos"]
+    assert sorted(t["state"] for t in exported) == [1, 2, 2, 2]
+
+
+def test_an_agent_that_cannot_start_leaves_its_todo_ready(world, monkeypatch):
+    def broken(*a, **kw):
+        raise RuntimeError("git worktree add failed")
+    monkeypatch.setattr(TICK, "start_agent", broken)
+    assert run_tick(world) == 1
+    assert sorted(states(world).values()) == [1, 1, 1, 1]
+
+
+def test_close_merged_moves_only_in_progress_todos_whose_pr_merged(world, monkeypatch):
+    conn = world["conn"]
+    todos = {t.project: t for t in DB.list_todos(conn)}
+    for p in ("alpha", "bravo"):
+        DB.set_state(conn, todos[p].id, 1, 2, DB.MATT)
+    asked = []
+
+    def fake_run(cmd, cwd):
+        asked.append(cmd[cmd.index("--head") + 1])
+        return "[{\"number\": 7}]" if "alpha" in cmd[cmd.index("--repo") + 1] else "[]"
+    monkeypatch.setattr(TICK, "run", fake_run)
+    done = TICK.close_merged(conn, {p: f"o/{p}" for p in PROJECTS}, world["tmp"])
+    assert sorted(asked) == sorted(f"todo-{todos[p].id}" for p in ("alpha", "bravo"))
+    assert done == [f"alpha: todo-{todos['alpha'].id} (PR merged)"]
+    now = states(world)
+    assert (now[todos["alpha"].id], now[todos["bravo"].id], now[todos["charlie"].id]) == (3, 2, 1)
+    assert DB.get(conn, todos["alpha"].id).done_at is not None
 
 
 def test_a_tick_at_the_cap_starts_nothing(world):
@@ -98,9 +124,9 @@ def test_a_tick_at_the_cap_starts_nothing(world):
     live = {f"todo-x{n}": {"pid": os.getpid(), "project": "x", "todo": "x", "branch": f"todo-x{n}",
                            "started": 0, "worktree": ""} for n in range(TICK.MAX_RUNNING)}
     (state / "agents.json").write_text(json.dumps(live))
-    before = git(world["todos_repo"], "rev-parse", "HEAD")
+    before = states(world)
     assert run_tick(world) == 0
-    assert git(world["todos_repo"], "rev-parse", "HEAD") == before
+    assert states(world) == before
     assert len(json.loads((state / "agents.json").read_text())) == TICK.MAX_RUNNING
 
 
@@ -145,26 +171,26 @@ def test_only_a_window_that_began_after_ten_is_due(start_hour, start_min, due_no
 
 def test_a_window_is_handled_once(world):
     assert run_tick(world) == 0
-    before = git(world["todos_repo"], "rev-parse", "HEAD")
+    before = states(world)
     assert run_tick(world) == 0  # the same window, a later cron run
-    assert git(world["todos_repo"], "rev-parse", "HEAD") == before
+    assert states(world) == before
 
 
 def test_a_tick_over_the_usage_limit_starts_nothing(world, capsys):
-    before = git(world["todos_repo"], "rev-parse", "HEAD")
+    before = states(world)
     assert run_tick(world, usage=TICK.Usage(session=10, week=90, session_resets=None)) == 0
     assert "NOT STARTING: the week is at 90%" in capsys.readouterr().out
-    assert git(world["todos_repo"], "rev-parse", "HEAD") == before
+    assert states(world) == before
     assert not (world["state"] / "agents.json").exists()
 
 
 def test_a_tick_that_cannot_read_the_usage_starts_nothing(world, capsys):
     def broken():
         raise RuntimeError("claude /usage failed")
-    before = git(world["todos_repo"], "rev-parse", "HEAD")
+    before = states(world)
     assert TICK.main(["--config", str(world["cfg"])], usage=broken, now=NIGHT) == 1
     assert "FAILED: cannot read the usage" in capsys.readouterr().out
-    assert git(world["todos_repo"], "rev-parse", "HEAD") == before
+    assert states(world) == before
 
 
 def test_no_usage_call_until_the_cached_reset_has_passed(world):

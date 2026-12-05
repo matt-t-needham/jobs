@@ -81,7 +81,7 @@ def test_reimport_of_a_project_is_refused(tmp_path, db):
     assert M.main(args) == 0
     n = len(DB.list_todos(db, open_only=False))
     assert M.main(args) == 1
-    with pytest.raises(T.TodoError):
+    with pytest.raises(DB.TodoError):
         DB.import_all(db, [replace(DB.list_todos(db)[0], id="0123456789")])
     assert len(DB.list_todos(db, open_only=False)) == n
 
@@ -101,10 +101,10 @@ def test_migrated_id_survives_a_text_edit(tmp_path, db):
 def test_set_state_refuses_a_stale_view_and_a_disallowed_move(db):
     t = DB.add(db, "demo", "Something", "Matt")
     DB.set_state(db, t.id, 0, 1, "Matt")
-    with pytest.raises(T.TodoError, match="reload"):
+    with pytest.raises(DB.TodoError, match="reload"):
         DB.set_state(db, t.id, 0, 1, "Matt")       # the caller still saw 0
     assert DB.set_state(db, t.id, 1, 3, "Matt").done_at is not None
-    with pytest.raises(T.TodoError, match="can't go"):
+    with pytest.raises(DB.TodoError, match="can't go"):
         DB.set_state(db, t.id, 3, 0, "Matt")       # done is final
     assert DB.get(db, t.id).state == 3
 
@@ -113,7 +113,7 @@ def test_edit_refuses_a_stale_updated_at(db, monkeypatch):
     t = DB.add(db, "demo", "Something", "Matt")
     monkeypatch.setattr(DB, "now", lambda: "2099-01-01T00:00:00.000000Z")
     DB.set_state(db, t.id, 0, 1, "Matt")
-    with pytest.raises(T.TodoError, match="changed since"):
+    with pytest.raises(DB.TodoError, match="changed since"):
         DB.edit(db, t.id, t.updated_at, "Matt", "New text", "", "")
     assert DB.get(db, t.id).text == "Something"
 

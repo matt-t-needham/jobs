@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """jobs broker: Jobs' one path for writing to the host (DESIGN.md §9a).
 
-Runs on the host as matt, because what it changes (the todo files and their
-commits, the redirect inboxes, and new sessions) is matt's. Its only door is one
+Runs on the host as matt, because what it changes (the todo database and its
+export, the redirect inboxes, and new sessions) is matt's. Its only door is one
 unix socket: no TCP listener. Every action carries the visitor's Access JWT,
 which the broker verifies itself (signature, audience, expiry), so it doesn't
 trust the container. Every action is audited, without its text.
@@ -20,16 +20,19 @@ import logging
 import os
 import re
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # collector.py: iso_ms()
 import collector  # noqa: E402
-from broker import todos as TODOS  # noqa: E402  (the package is importable from the repo root inserted above)
+from broker import todos_db as DB  # noqa: E402  (the package is importable from the repo root inserted above)
+from broker import todos_inbox as TODO_INBOX  # noqa: E402
 from broker import tick as TICK  # noqa: E402
 from broker import reviews as REVIEWS  # noqa: E402
 import inbox as INBOX  # noqa: E402
@@ -58,9 +61,10 @@ class Settings:
     state_dir: Path
     aud: str
     team: str
-    todos_dir: Optional[Path] = None   # bix-infra/todos: one <project>.md per project
+    todos_db: Optional[Path] = None      # todos.db; None turns every todo action off
+    todos_inbox: Optional[Path] = None   # ai.Bix's suggestions, ingested on every `todos`
+    todos_export: Optional[Path] = None  # todos.json, rewritten after every todo write
     repos: Dict[str, str] = field(default_factory=dict)  # project name -> GitHub owner/repo
-    todos_repo: Optional[Path] = None  # the checkout that holds todosDir; changes are committed here
     project_dirs: Dict[str, str] = field(default_factory=dict)  # project name -> local folder
     claude_bin: str = "claude"         # for Start now: the usage check and the agent
     # Redirects: one <sessionId>.jsonl each. hook.py finds it as its spool's sibling, so the
@@ -76,12 +80,17 @@ class Settings:
 
 
 class Broker:
-    ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "prs", "redirect", "inbox",
-               "review", "reviews")
+    ACTIONS = ("todos", "todo_set", "todo_add", "todo_edit", "todo_start", "todo_suggestion_done",
+               "todo_suggestion_keep", "prs", "redirect", "inbox", "review", "reviews")
 
     def __init__(self, cfg: Settings, verify: Callable[[str], bool],
                  usage: Optional[Callable[[], "TICK.Usage"]] = None) -> None:
         cfg.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # The inbox (rw) and the export (ro) are bind-mounted into ai-router; it reads and
+        # writes them as matt's uid, so 0755 is enough and they must exist before compose.
+        for d in (cfg.todos_inbox, cfg.todos_export.parent if cfg.todos_export else None):
+            if cfg.todos_db is not None and d is not None:
+                d.mkdir(mode=0o755, parents=True, exist_ok=True)
         self.cfg = cfg
         self.verify = verify
         # Start now's usage check: the tick's own (`claude -p /usage`), unless a test passes one.
@@ -116,50 +125,91 @@ class Broker:
 
     # Projects, todos and pull requests (DESIGN.md §12) -------------------------
 
-    def _todo_files(self) -> Dict[str, Path]:
-        if self.cfg.todos_dir is None:
-            raise BrokerError("no todos directory is configured (todosDir)", 503)
-        return {p.stem: p for p in TODOS.project_files(self.cfg.todos_dir)}
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        if self.cfg.todos_db is None:
+            raise BrokerError("todos are off: no todosDb is configured", 503)
+        conn = DB.connect(self.cfg.todos_db)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def _export(self, conn: sqlite3.Connection) -> None:
+        """After every write: the JSON export ai.Bix and the metrics read. The write stands
+        either way, so a failed export says so rather than looking like a refusal."""
+        if self.cfg.todos_export is None:
+            return
+        try:
+            DB.export_json(conn, self.cfg.todos_export)
+        except OSError as e:
+            log.error("todos export FAILED: %s", e.strerror)
+            raise BrokerError(f"saved, but the export failed: {e.strerror}", 500)
+
+    def _ingest(self, conn: sqlite3.Connection) -> None:
+        """ai.Bix's waiting suggestions, before a list. A failure is logged and the list still
+        answers: the files stay in the inbox for the next try."""
+        if self.cfg.todos_inbox is None or self.cfg.todos_db is None:
+            return
+        try:
+            result = TODO_INBOX.ingest(conn, self.cfg.todos_inbox, self.cfg.todos_db)
+        except OSError as e:
+            log.error("todo inbox ingest FAILED: %s", e.__class__.__name__)
+            return
+        if result.added:
+            self._export(conn)
 
     def _todos(self, _req: Dict[str, Any]) -> Dict[str, Any]:
-        projects = []
-        for name, path in sorted(self._todo_files().items()):
-            try:
-                items = TODOS.read_project(path)
-            except OSError as e:
-                # Surface it: the page shows the error for this project, not an empty list.
-                projects.append({"name": name, "items": [], "error": f"cannot read the todo file: {e.strerror}"})
-                continue
-            projects.append({"name": name, "error": None, "items": [
-                {"id": i.id, "state": i.state, "text": i.text, "more": i.more, "section": i.section,
-                 "author": i.author, "why": i.why, "notes": i.notes} for i in items]})
-        return {"projects": projects}
+        """Every todo, by project: those with any todo, plus every configured project so
+        New todo can offer it. Each item carries its open ai.Bix suggestion, if any."""
+        with self._db() as conn:
+            self._ingest(conn)
+            todos = DB.list_todos(conn, open_only=False)
+            suggested = DB.suggestions(conn)
+        by_project: Dict[str, List[Dict[str, Any]]] = {
+            name: [] for name in set(self.cfg.project_dirs) | set(self.cfg.repos)
+            if DB.PROJECT.fullmatch(name)}
+        for t in todos:
+            text, _, more = t.text.partition("\n")
+            sug = suggested.get(t.id)
+            by_project.setdefault(t.project, []).append({
+                "id": t.id, "state": t.state, "text": text, "more": more,
+                "author": DB.author_of(t.by), "source": t.source, "why": t.why, "notes": t.notes,
+                "createdAt": t.created_at, "updatedAt": t.updated_at, "doneAt": t.done_at,
+                "suggestion": None if sug is None else {
+                    "id": sug.id, "kind": sug.kind, "seenState": sug.seen_state,
+                    "actor": sug.actor, "at": sug.created_at}})
+        return {"projects": [{"name": n, "error": None, "items": by_project[n]}
+                             for n in sorted(by_project)]}
 
-    def _project_path(self, req: Dict[str, Any]) -> Tuple[str, Path]:
-        project = req.get("project")
-        if not isinstance(project, str):
-            raise BrokerError("project is needed", 400)
-        files = self._todo_files()
-        if project not in files:
-            raise BrokerError("no such project", 404)
-        return project, files[project]
-
-    def _write(self, project: str, path: Path, change: Callable[[str], str], message: str) -> None:
-        """Read, change and replace one todo file under the todos lock, then commit it.
-        A TodoError (stale view, bad field) is a 409 and leaves the file alone."""
-        assert self.cfg.todos_dir is not None  # _todo_files refused already
-        with TODOS.locked(self.cfg.todos_dir):
+    def _write(self, change: Callable[[sqlite3.Connection], Any]) -> Any:
+        """One change to the database, then the export. A TodoError (stale view, bad field,
+        unknown item) is a 409 and changes nothing."""
+        with self._db() as conn:
             try:
-                updated = change(path.read_text())
-            except TODOS.TodoError as e:
+                out = change(conn)
+            except DB.TodoError as e:
                 raise BrokerError(str(e), 409)
-            TODOS.write_atomic(path, updated)
-            if self.cfg.todos_repo is not None:
-                try:
-                    TODOS.commit_file(self.cfg.todos_repo, path, message)
-                except TODOS.CommitError as e:
-                    # The file is changed on disk; say so, so nobody assumes it was committed.
-                    raise BrokerError(f"saved, but not committed: {e}", 500)
+            self._export(conn)
+        return out
+
+    @staticmethod
+    def _str(req: Dict[str, Any], key: str) -> str:
+        v = req.get(key)
+        if not isinstance(v, str) or not v:
+            raise BrokerError(f"{key} is needed", 400)
+        return v
+
+    def _project_todo(self, conn: sqlite3.Connection, req: Dict[str, Any]) -> DB.Todo:
+        """The todo the request names, which must be in the project it names."""
+        project, todo_id = self._str(req, "project"), self._str(req, "todoId")
+        try:
+            todo = DB.get(conn, todo_id)
+        except DB.TodoError:
+            raise BrokerError("no such todo in that project; reload and try again", 404)
+        if todo.project != project:
+            raise BrokerError("no such todo in that project; reload and try again", 404)
+        return todo
 
     @staticmethod
     def _state(req: Dict[str, Any], key: str) -> int:
@@ -169,43 +219,50 @@ class Broker:
         return v
 
     def _todo_set(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        project, path = self._project_path(req)
-        item_id = req.get("todoId")
-        if not isinstance(item_id, str):
-            raise BrokerError("todoId is needed", 400)
         expected, to = self._state(req, "expected"), self._state(req, "to")
-        self._write(project, path, lambda text: TODOS.set_state(text, item_id, expected, to),
-                    f"todos: {project} -> {TODOS.STATES.get(to, to)}")
-        return {"project": project, "todoId": item_id, "state": to}
+
+        def change(conn: sqlite3.Connection) -> DB.Todo:
+            todo = self._project_todo(conn, req)
+            return DB.set_state(conn, todo.id, expected, to, DB.MATT)
+        t = self._write(change)
+        return {"project": t.project, "todoId": t.id, "state": t.state}
 
     def _todo_add(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        """A new item from the board: not ready (0), By Matt."""
-        project, path = self._project_path(req)
-        new: Dict[str, str] = {}
-
-        def change(text: str) -> str:
-            out, new["id"] = TODOS.add_item(text, req.get("text"), TODOS.MATT,
-                                            why=req.get("why"), notes=req.get("notes"))
-            return out
-        self._write(project, path, change, f"todos: {project} + new item")
-        return {"project": project, "todoId": new["id"], "state": 0}
+        """A new item from the board: not ready (0), by Matt."""
+        project = self._str(req, "project")
+        t = self._write(lambda conn: DB.add(conn, project, req.get("text"), DB.MATT,
+                                            why=req.get("why"), notes=req.get("notes"), source="matt"))
+        return {"project": t.project, "todoId": t.id, "state": t.state}
 
     def _todo_edit(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        """New text, Why and Notes for one item. The caller names the id, text and state it
-        saw; the id is a hash of the text, so the reply carries the new one."""
-        project, path = self._project_path(req)
-        item_id, old_text = req.get("todoId"), req.get("expectedText")
-        if not (isinstance(item_id, str) and isinstance(old_text, str)):
-            raise BrokerError("todoId and expectedText are needed", 400)
-        expected = self._state(req, "expected")
-        new: Dict[str, str] = {}
+        """New text, Why and Notes for one item. The caller names the `updatedAt` it saw; any
+        change since is refused. The id stays."""
+        seen = self._str(req, "expectedUpdatedAt")
 
-        def change(text: str) -> str:
-            out, new["id"] = TODOS.edit_item(text, item_id, old_text, expected, req.get("text"),
-                                             req.get("why"), req.get("notes"))
-            return out
-        self._write(project, path, change, f"todos: {project} edit")
-        return {"project": project, "todoId": new["id"], "state": expected}
+        def change(conn: sqlite3.Connection) -> DB.Todo:
+            todo = self._project_todo(conn, req)
+            return DB.edit(conn, todo.id, seen, DB.MATT, req.get("text"), req.get("why"),
+                           req.get("notes"))
+        t = self._write(change)
+        return {"project": t.project, "todoId": t.id, "state": t.state}
+
+    def _suggestion_id(self, req: Dict[str, Any]) -> int:
+        v = req.get("suggestionId")
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise BrokerError("suggestionId must be an integer", 400)
+        return v
+
+    def _todo_suggestion_done(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Matt agrees with ai.Bix: the todo is done, if it is still in the state ai.Bix saw."""
+        sid = self._suggestion_id(req)
+        t = self._write(lambda conn: DB.accept_suggestion(conn, sid, DB.MATT))
+        return {"project": t.project, "todoId": t.id, "state": t.state}
+
+    def _todo_suggestion_keep(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Matt keeps the todo open: the suggestion goes, nothing else changes."""
+        sid = self._suggestion_id(req)
+        self._write(lambda conn: DB.dismiss_suggestion(conn, sid))
+        return {"suggestionId": sid}
 
     def _usage_gate(self, what: str) -> None:
         """The tick's usage limits, for anything the board starts (Start now, a review)."""
@@ -219,24 +276,20 @@ class Broker:
     def _todo_start(self, req: Dict[str, Any]) -> Dict[str, Any]:
         """Start now: the project agent on one ready item, at once, under the tick's rules
         (usage limits, MAX_RUNNING, one item in progress per project) and its code path."""
-        project, _path = self._project_path(req)
-        item_id = req.get("todoId")
-        if not isinstance(item_id, str):
-            raise BrokerError("todoId is needed", 400)
+        with self._db() as conn:
+            todo = self._project_todo(conn, req)
+        assert self.cfg.todos_db is not None   # _db refused already
         self._usage_gate("not started")
-        assert self.cfg.todos_dir is not None
         try:
-            entry, commit_error = TICK.start_ready(
-                project, item_id, todos_dir=self.cfg.todos_dir, todos_repo=self.cfg.todos_repo,
-                state_dir=self.cfg.state_dir, claude_bin=self.cfg.claude_bin,
+            entry = TICK.start_ready(
+                todo.project, todo.id, db=self.cfg.todos_db, export=self.cfg.todos_export,
+                by=DB.MATT, state_dir=self.cfg.state_dir, claude_bin=self.cfg.claude_bin,
                 project_dirs=self.cfg.project_dirs)
         except TICK.StartRefused as e:
             raise BrokerError(f"not started: {e}", 409)
         except (RuntimeError, OSError) as e:
-            raise BrokerError(f"the agent could not start: {e}", 500)
-        if commit_error:
-            raise BrokerError(f"started, but the todo change wasn't committed: {commit_error}", 500)
-        return {"project": project, "todoId": item_id, "state": 2, "branch": entry["branch"]}
+            raise BrokerError(f"the agent could not start, or the export after it failed: {e}", 500)
+        return {"project": todo.project, "todoId": todo.id, "state": 2, "branch": entry["branch"]}
 
     # Redirects (DESIGN.md §9d) ---------------------------------------------------
 
@@ -557,19 +610,24 @@ def serve(broker: Broker) -> None:
     srv.serve_forever()
 
 
+def _path(raw: Dict[str, Any], key: str) -> Optional[Path]:
+    v = raw.get(key)
+    return Path(os.path.expanduser(v)) if isinstance(v, str) and v else None
+
+
 def load_settings(raw: Dict[str, Any]) -> Settings:
     state = Path(os.path.expanduser(raw.get("stateDir", "~/jobs/broker")))
     if not raw.get("aud") or not raw.get("team"):
         raise SystemExit("broker config needs aud and team (the Access app's audience and team domain)")
-    todos_dir = raw.get("todosDir")
     repos = raw.get("repos", {})
     if not isinstance(repos, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in repos.items()):
         raise SystemExit("config repos must map project names to owner/repo strings")
     return Settings(
         socket_path=state / "broker.sock", state_dir=state, aud=raw["aud"], team=raw["team"],
-        todos_dir=Path(os.path.expanduser(todos_dir)) if todos_dir else None,
+        todos_db=_path(raw, "todosDb"),
+        todos_inbox=_path(raw, "todosInbox"),
+        todos_export=_path(raw, "todosExport"),
         repos=repos,
-        todos_repo=Path(os.path.expanduser(raw["todosRepo"])) if raw.get("todosRepo") else None,
         project_dirs=raw.get("projectDirs", {}),
         claude_bin=os.path.expanduser(raw.get("claudeBin", "~/.local/bin/claude")),
         cards_dir=Path(os.path.expanduser(raw.get("cardsDir", "~/jobs/cards"))),
@@ -608,7 +666,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s broker %(message)s")
     raw = json.loads(args.config.read_text())
     cfg = load_settings(raw)
-    serve(Broker(cfg, access_verifier(cfg.aud, cfg.team)))
+    broker = Broker(cfg, access_verifier(cfg.aud, cfg.team))
+    if cfg.todos_db is not None:
+        # The export exists from the start (the importer doesn't write one), for ai.Bix.
+        with broker._db() as conn:
+            try:
+                broker._export(conn)
+            except BrokerError:
+                pass   # logged as FAILED by _export; the next write tries again
+
+    serve(broker)
     return 0
 
 

@@ -136,6 +136,35 @@ def test_needs_you_queue_never_drops_an_unsorted_or_failed_task(local, monkeypat
     assert q["todos"] is None and q["todosError"] == "the broker isn't reachable"
 
 
+def test_a_suggestion_and_a_suggestion_answer_reach_the_queue(local, monkeypatch):
+    """ai.Bix's done suggestions ride on the broker's todo list into the queue, and an answer
+    from the page asks for the list again, so the row goes on the next state."""
+    monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
+    sug = {"id": 5, "kind": "complete", "seenState": 1, "actor": "local:x", "at": "t"}
+    answered = []
+
+    def fake(socket_path, req):
+        if req["action"] == "todo_suggestion_keep":
+            assert req["suggestionId"] == 5
+            answered.append(1)
+            return {"ok": True, "suggestionId": 5}
+        if req["action"] == "todos":
+            return {"ok": True, "projects": [{"name": "jobs", "error": None, "items": [
+                {"id": "0123456789", "state": 1, "text": "Rotate logs", "author": "Matt",
+                 "suggestion": None if answered else sug}]}]}
+        return {"ok": True, "repos": [], "reviews": []}
+
+    monkeypatch.setattr(web, "broker_call", fake)
+    store = web.Store()
+    store.set(snap())
+    c = client(store)
+    assert c.get("/api/state").json()["queue"]["suggestions"] == [
+        {"project": "jobs", "id": "0123456789", "text": "Rotate logs", "suggestionId": 5,
+         "actor": "local:x", "at": "t"}]
+    assert c.post("/api/broker/todo_suggestion_keep", json={"suggestionId": 5}).status_code == 200
+    assert c.get("/api/state").json()["queue"]["suggestions"] == []
+
+
 def test_prs_attach_to_a_session_by_head_branch_in_its_folders_repo(local, monkeypatch):
     monkeypatch.setattr(config, "BROKER_SOCKET", "/nonexistent.sock")
 
