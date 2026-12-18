@@ -41,6 +41,8 @@ def world(tmp_path, monkeypatch):
         subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
         return clone
 
+    # A docker build can't create namespaces, so the real sandbox only runs on the host.
+    monkeypatch.setattr(TICK, "sandbox", lambda: [])
     folders = {p: repo_with_remote(p) for p in PROJECTS}
     (tmp_path / "inbox").mkdir()
     db = tmp_path / "todos.db"
@@ -97,6 +99,35 @@ def test_an_agent_that_cannot_start_leaves_its_todo_ready(world, monkeypatch):
     monkeypatch.setattr(TICK, "start_agent", broken)
     assert run_tick(world) == 1
     assert sorted(states(world).values()) == [1, 1, 1, 1]
+
+
+def test_without_a_working_sandbox_the_tick_starts_nothing(world, monkeypatch):
+    def no_sandbox():
+        raise RuntimeError("bwrap failed")
+    monkeypatch.setattr(TICK, "sandbox", no_sandbox)
+    assert run_tick(world) == 1
+    assert sorted(states(world).values()) == [1, 1, 1, 1]
+
+
+def test_a_clone_without_origin_head_still_starts(world):
+    git(world["tmp"] / "alpha", "remote", "set-head", "origin", "--delete")
+    assert run_tick(world) == 0
+    assert {t.project: t.state for t in DB.list_todos(world["conn"])}["alpha"] == 2
+
+
+@pytest.mark.parametrize("broken", ["not configured", "not a git repo"])
+def test_a_project_no_agent_can_work_in_takes_no_place(world, capsys, broken):
+    cfg = json.loads(world["cfg"].read_text())
+    if broken == "not configured":
+        del cfg["projectDirs"]["alpha"]
+    else:
+        (world["tmp"] / "plain").mkdir()
+        cfg["projectDirs"]["alpha"] = str(world["tmp"] / "plain")
+    world["cfg"].write_text(json.dumps(cfg))
+    assert run_tick(world) == 0
+    assert {t.project: t.state for t in DB.list_todos(world["conn"])} == {
+        "alpha": 1, "bravo": 2, "charlie": 2, "delta": 2}
+    assert "SKIPPED alpha" in capsys.readouterr().out
 
 
 def test_close_merged_moves_only_in_progress_todos_whose_pr_merged(world, monkeypatch):

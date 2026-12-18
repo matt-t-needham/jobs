@@ -21,7 +21,8 @@ The board's Start now (the broker's todo_start) uses the same rules and the same
 Every run, before any of that, ingests ai.Bix's todo inbox (todos_inbox.py).
 
 An agent is `claude -p` (Opus) in its own git worktree, on branch todo-<id>. It implements
-the todo, opens a draft PR and stops. It never merges. Todos live in todos.db (todos_db.py);
+the todo, opens a draft PR and stops. It never merges. The tick's agents run in a sandbox
+with no way to the TV, speakers or remotes (`sandbox`): nobody is awake to notice. Todos live in todos.db (todos_db.py);
 each state change is written there and the JSON export rewritten.
 
     python3 -I broker/tick.py --config config/broker.json
@@ -67,6 +68,19 @@ ALLOWED_TOOLS = ",".join([
     "Bash(git:*)", "Bash(gh pr create:*)", "Bash(gh pr view:*)",
     "Bash(python3:*)", "Bash(python3 -m pytest:*)", "Bash(docker build:*)",
 ])
+BWRAP = "/usr/bin/bwrap"
+# Hidden from the tick's agents: the sockets and keys that reach the screen, the sound
+# server, Steam, the desktop session, the Shield (adb) and the deploy and game-launch APIs.
+HIDDEN = ["/run/user", "/run/dbus", "/tmp/.X11-unix", "~/.steam", "~/.android", "~/.config/bix"]
+HIDDEN_FILES = ["~/.Xauthority"]
+HANDS_OFF = (
+    "Nobody is watching, and people are asleep. Don't do anything that could be seen or "
+    "heard in the house: no turning on or controlling the TV, receiver, Shield, speakers, "
+    "lights or e-paper screen, no playing media, no launching games, no sound. Don't call "
+    "the running services that do those things, and don't use docker for anything except "
+    "`docker build`. Write the code and test it with fakes. If the todo can't be done "
+    "without real hardware, do the part you can and say in the pull request what still "
+    "needs testing by hand.\n")
 
 
 @dataclass
@@ -76,9 +90,20 @@ class Usage:
     session_resets: Optional[str]    # the CLI's reset time for the window, as printed, or None
 
 
-def pick(todos: List[DB.Todo]) -> List[DB.Todo]:
+def unstartable(project: str, project_dirs: Dict[str, str]) -> Optional[str]:
+    """Why no agent can work in this project, or None."""
+    folder = project_dirs.get(project)
+    if not folder:
+        return "no local folder configured (projectDirs)"
+    if not (Path(os.path.expanduser(folder)) / ".git").exists():
+        return "its folder is missing or isn't a git repo"
+    return None
+
+
+def pick(todos: List[DB.Todo], project_dirs: Dict[str, str]) -> List[DB.Todo]:
     """The oldest ready-to-start todo of each project that has none in progress, projects in
-    name order, at most PROJECTS_PER_TICK of them."""
+    name order, at most PROJECTS_PER_TICK of them. A project no agent can work in is
+    reported and takes no place."""
     projects: Dict[str, List[DB.Todo]] = {}
     for t in todos:
         projects.setdefault(t.project, []).append(t)
@@ -88,6 +113,10 @@ def pick(todos: List[DB.Todo]) -> List[DB.Todo]:
             continue
         ready = [i for i in projects[name] if i.state == 1]
         if ready:
+            why = unstartable(name, project_dirs)
+            if why:
+                print(f"SKIPPED {name}: {why}")
+                continue
             chosen.append(ready[0])
         if len(chosen) == PROJECTS_PER_TICK:
             break
@@ -189,11 +218,31 @@ def run(cmd: List[str], cwd: Path) -> str:
 
 
 def default_branch(folder: Path) -> str:
+    # Only a fresh `git clone` sets origin/HEAD, and nothing updates it: ask the remote.
+    run(["git", "remote", "set-head", "origin", "--auto"], folder)
     ref = run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], folder).strip()
     return ref.split("/", 1)[1] if "/" in ref else ref
 
 
-def prompt_for(project: str, item: DB.Todo, branch: str) -> str:
+def sandbox() -> List[str]:
+    """The command prefix that keeps an agent away from the physical world: a bare /dev (no
+    sound card, IR blaster, input or display devices) and HIDDEN out of sight. It also
+    disables sudo. The network (with X's abstract socket) and docker stay, because the
+    agent needs its API, GitHub and `docker build`; HANDS_OFF covers those. Raises if it can't run, so nothing starts."""
+    # bwrap would create a missing mount point on the real disk, so only hide what exists.
+    cmd = [BWRAP, "--bind", "/", "/", "--dev", "/dev"]
+    for path in map(os.path.expanduser, HIDDEN):
+        if os.path.isdir(path):
+            cmd += ["--tmpfs", path]
+    for path in map(os.path.expanduser, HIDDEN_FILES):
+        if os.path.exists(path):
+            cmd += ["--ro-bind", "/dev/null", path]
+    cmd.append("--")
+    run(cmd + ["true"], Path("/"))
+    return cmd
+
+
+def prompt_for(project: str, item: DB.Todo, branch: str, unattended: bool) -> str:
     return (
         f"You are the project agent for {project}. Work this todo, and only this one:\n\n"
         f"{textwrap.indent(item.text, '    ')}\n\n"
@@ -203,11 +252,13 @@ def prompt_for(project: str, item: DB.Todo, branch: str) -> str:
         "4. Commit with a short message, push the branch, and open a DRAFT pull request with "
         "`gh pr create --draft`. Never merge it, and never mark it ready.\n"
         "5. Stop when the draft is open, and print its URL.\n"
+        + (f"\n{HANDS_OFF}" if unattended else "")
     )
 
 
 def start_agent(project: str, item: DB.Todo, folder: Path, state_dir: Path,
-                claude_bin: str) -> Dict[str, Any]:
+                claude_bin: str, unattended: bool) -> Dict[str, Any]:
+    prefix = sandbox() if unattended else []
     branch = f"todo-{item.id}"
     worktree = folder / ".claude" / "worktrees" / branch
     run(["git", "fetch", "-q", "origin"], folder)
@@ -217,7 +268,7 @@ def start_agent(project: str, item: DB.Todo, folder: Path, state_dir: Path,
     log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = open(log_dir / f"{branch}.log", "ab")
     proc = subprocess.Popen(
-        [claude_bin, "-p", prompt_for(project, item, branch), "--model", "opus",
+        [*prefix, claude_bin, "-p", prompt_for(project, item, branch, unattended), "--model", "opus",
          "--permission-mode", "acceptEdits", "--allowedTools", ALLOWED_TOOLS],
         cwd=worktree, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
         start_new_session=True)
@@ -252,9 +303,11 @@ def _agents_locked(state_dir: Path) -> Iterator[None]:
 
 
 def start_ready(project: str, item_id: str, *, db: Path, export: Optional[Path], by: str,
-                state_dir: Path, claude_bin: str, project_dirs: Dict[str, str]) -> Dict[str, Any]:
+                state_dir: Path, claude_bin: str, project_dirs: Dict[str, str],
+                unattended: bool) -> Dict[str, Any]:
     """Start the project agent on one ready-to-start item (1 -> 2): the one code path for the
     tick and for Start now. The usage check is the caller's (it runs once per tick).
+    `unattended` (the tick) adds the sandbox; Start now is Matt, awake, choosing the item.
 
     Under the agents lock, refuses (StartRefused, nothing changed) when MAX_RUNNING agents
     are running or the project has no local folder. Then claims the item in one database
@@ -278,7 +331,7 @@ def start_ready(project: str, item_id: str, *, db: Path, export: Optional[Path],
             except DB.TodoError as e:
                 raise StartRefused(str(e))
             try:
-                entry = start_agent(project, item, folder, state_dir, claude_bin)
+                entry = start_agent(project, item, folder, state_dir, claude_bin, unattended)
             except BaseException:
                 DB.set_state(conn, item.id, 2, 1, by)   # the claim is undone: nothing started
                 raise
@@ -410,11 +463,11 @@ def _tick(conn: sqlite3.Connection, db: Path, inbox: Optional[Path], export: Opt
         return 0
 
     failures = 0
-    for item in pick(DB.list_todos(conn))[:room]:
+    for item in pick(DB.list_todos(conn), dirs)[:room]:
         name = item.project
         try:
             entry = start_ready(name, item.id, db=db, export=export, by="tick", state_dir=state_dir,
-                                claude_bin=claude_bin, project_dirs=dirs)
+                                claude_bin=claude_bin, project_dirs=dirs, unattended=True)
         except StartRefused as e:
             print(f"FAILED {name}: not started: {e}")
             failures += 1
