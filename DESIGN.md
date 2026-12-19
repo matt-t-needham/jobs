@@ -952,7 +952,14 @@ one per project with no item in progress, each on that project's oldest ready to
 started by the tick or Start now run at once; agents started by hand don't count. A tick at the cap starts nothing. An
 agent is `claude -p` (Opus) in its own worktree on `todo-<id>`. It may read and edit, run git,
 `gh pr create`, the tests and `docker build`; anything else is refused without a person
-watching. It opens a draft PR and stops. Every state change is written to the database
+watching. It opens a draft PR and stops. The tick's agents must not touch the physical world (TV,
+sound, remotes, games; Matt, 2026-12-18): they run under `bwrap` with a bare `/dev` and the
+display, sound, D-Bus, Steam, adb and `~/.config/bix` paths hidden (`tick.sandbox`), and the
+prompt says so. If the sandbox can't run, nothing starts. The network, the docker socket
+and X's abstract socket (`DISPLAY=:0`) are still reachable, so for those the prompt is the
+only guard. Start now has no sandbox:
+Matt is there. A project with no folder in `projectDirs`, or whose folder isn't a git repo,
+is skipped with a `SKIPPED` line and takes no place. Every state change is written to the database
 (updated by `tick`) and the export rewritten. **Not built:** the main agent's routing of
 requests.
 

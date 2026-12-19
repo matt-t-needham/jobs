@@ -284,7 +284,7 @@ class Broker:
             entry = TICK.start_ready(
                 todo.project, todo.id, db=self.cfg.todos_db, export=self.cfg.todos_export,
                 by=DB.MATT, state_dir=self.cfg.state_dir, claude_bin=self.cfg.claude_bin,
-                project_dirs=self.cfg.project_dirs)
+                project_dirs=self.cfg.project_dirs, unattended=False)
         except TICK.StartRefused as e:
             raise BrokerError(f"not started: {e}", 409)
         except (RuntimeError, OSError) as e:
