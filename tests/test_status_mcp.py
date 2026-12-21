@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,14 @@ from status_mcp import CardError, Context, handle, validate
 
 PARENT = 4242
 
+class AllOn:
+    """Every switch on: these tests are about the tools, not the switches."""
+    def check(self, tool_id):
+        return True, "allowed"
+
+
+OPEN = status_mcp.ToolGate(AllOn())
+
 
 @pytest.fixture
 def ctx(tmp_path):
@@ -16,7 +25,7 @@ def ctx(tmp_path):
     sessions.mkdir()
     cards.mkdir()
     (sessions / f"{PARENT}.json").write_text(json.dumps({"pid": PARENT, "sessionId": "abc-123"}))
-    return Context(sessions, cards, PARENT, clock=lambda: 1_000)
+    return Context(sessions, cards, PARENT, clock=lambda: 1_000, gate=OPEN)
 
 
 def call(ctx, args):
@@ -48,7 +57,7 @@ def test_card_lands_for_the_session_whose_pid_is_the_parent(ctx):
 
 
 def test_no_session_file_for_the_parent_is_refused(tmp_path):
-    ctx = Context(tmp_path, tmp_path, 99, clock=lambda: 1)
+    ctx = Context(tmp_path, tmp_path, 99, clock=lambda: 1, gate=OPEN)
     result = call(ctx, {"goal": "g"})
     assert result["isError"] is True
     assert "no session file" in result["content"][0]["text"]
@@ -81,7 +90,8 @@ def test_add_todo_always_writes_not_ready_with_the_calling_sessions_author(tmp_p
         "pid": PARENT, "sessionId": "abc-123", "name": "fix roster sync",
         "cwd": str(apps / "jobs" / ".claude" / "worktrees" / "p3")}))
     db, export = tmp_path / "todos.db", tmp_path / "export" / "todos.json"
-    ctx = Context(sessions, tmp_path, PARENT, todos_db=db, todos_export=export, apps_root=apps)
+    ctx = Context(sessions, tmp_path, PARENT, todos_db=db, todos_export=export, apps_root=apps,
+                  gate=OPEN)
     # A caller can't choose the state, the author or the source: no field the tool reads.
     result = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "add_todo", "arguments": {"project": "infra", "text": "Rotate logs", "why": "disk",
@@ -112,4 +122,120 @@ def test_add_todo_refuses_unsafe_project_names(tmp_path, ctx, project):
     result = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "add_todo", "arguments": {"project": project, "text": "x"}}}, ctx)["result"]
     assert result["isError"] is True
+    assert not ctx.todos_db.exists()
+
+
+# --- The switches on mcp.bix.computer (bix-infra's capabilities module, by path) ---------
+
+CAPABILITIES = Path(os.environ.get("JOBS_CAPABILITIES_MODULE",
+                                   os.path.expanduser(status_mcp.CAPABILITY_DEFAULTS["module"])))
+needs_module = pytest.mark.skipif(not CAPABILITIES.is_file(),
+                                  reason=f"no capabilities module at {CAPABILITIES}")
+MANIFEST = """
+[[tool]]
+id = "jobs.report_status"
+service = "jobs"
+kind = "act"
+agents = ["claude-code"]
+keep_on_without_toggles = true
+summary = "status cards"
+
+[[tool]]
+id = "jobs.add_todo"
+service = "jobs"
+kind = "act"
+agents = ["claude-code"]
+summary = "add a todo"
+
+[[tool]]
+id = "jobs.list_todos"
+service = "jobs"
+kind = "read"
+agents = ["claude-code"]
+summary = "list todos"
+"""
+
+
+def write_toggles(path, off):
+    path.write_text(json.dumps({"version": 1, "agents": {
+        "claude-code": {"all_off": False, "off": off}}}))
+
+
+@pytest.fixture
+def switched(tmp_path):
+    """A server with todos and real switches: (ctx, toggles path)."""
+    (tmp_path / "capabilities.toml").write_text(MANIFEST)
+    (tmp_path / "services.toml").write_text('[[service]]\nid = "jobs"\n')
+    toggles = tmp_path / "toggles.json"
+    write_toggles(toggles, [])
+    gate = status_mcp.load_gate({"module": CAPABILITIES, "manifest": tmp_path / "capabilities.toml",
+                                 "services": tmp_path / "services.toml", "toggles": toggles})
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / f"{PARENT}.json").write_text(json.dumps({"pid": PARENT, "sessionId": "abc-123"}))
+    cards = tmp_path / "cards"
+    cards.mkdir()
+    ctx = Context(sessions, cards, PARENT, clock=lambda: 1_000, todos_db=tmp_path / "todos.db", gate=gate)
+    return ctx, toggles
+
+
+def tool_call(ctx, name, args):
+    return handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": name, "arguments": args}}, ctx)["result"]
+
+
+def todo_count(ctx):
+    if not ctx.todos_db.exists():
+        return 0
+    conn = status_mcp.DB.connect(ctx.todos_db)
+    try:
+        return len(status_mcp.DB.list_todos(conn))
+    finally:
+        conn.close()
+
+
+def listed(ctx):
+    return [t["name"] for t in handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, ctx)["result"]["tools"]]
+
+
+@needs_module
+def test_a_switch_flipped_between_calls_applies_to_the_next_call(switched):
+    ctx, toggles = switched
+    write_toggles(toggles, ["jobs.add_todo"])
+    refused = tool_call(ctx, "add_todo", {"project": "jobs", "text": "x"})
+    assert refused == {"isError": True, "content": [{"type": "text", "text":
+        "add_todo is switched off on mcp.bix.computer "
+        "(refused: jobs.add_todo is switched off for claude-code)."}]}
+    assert todo_count(ctx) == 0
+    assert listed(ctx) == ["report_status", "list_todos"]
+    write_toggles(toggles, [])
+    assert tool_call(ctx, "add_todo", {"project": "jobs", "text": "x"})["isError"] is False
+    assert todo_count(ctx) == 1
+    assert listed(ctx) == ["report_status", "add_todo", "list_todos"]
+
+
+@needs_module
+def test_without_the_toggles_file_act_tools_are_off_but_status_cards_and_reads_stay(switched):
+    ctx, toggles = switched
+    toggles.unlink()
+    assert tool_call(ctx, "list_todos", {})["isError"] is False
+    refused = tool_call(ctx, "add_todo", {"project": "jobs", "text": "x"})
+    assert refused["isError"] is True and "switches unreadable" in refused["content"][0]["text"]
+    assert todo_count(ctx) == 0
+    assert tool_call(ctx, "report_status", {"goal": "g"})["isError"] is False
+
+
+def test_without_the_capabilities_module_only_status_cards_stay_on(tmp_path):
+    gate = status_mcp.load_gate({k: tmp_path / "missing" for k in status_mcp.CAPABILITY_DEFAULTS})
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / f"{PARENT}.json").write_text(json.dumps({"pid": PARENT, "sessionId": "abc-123"}))
+    ctx = Context(sessions, tmp_path, PARENT, clock=lambda: 1, todos_db=tmp_path / "todos.db", gate=gate)
+    assert listed(ctx) == ["report_status"]
+    assert tool_call(ctx, "report_status", {"goal": "g"})["isError"] is False
+    for name in ("add_todo", "list_todos"):
+        refused = tool_call(ctx, name, {"project": "jobs", "text": "x"})
+        assert refused["isError"] is True
+        assert "switched off on mcp.bix.computer" in refused["content"][0]["text"]
+        assert "can't be loaded" in refused["content"][0]["text"]
     assert not ctx.todos_db.exists()

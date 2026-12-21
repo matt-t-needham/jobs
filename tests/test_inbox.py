@@ -17,6 +17,14 @@ HOOK = str(Path(__file__).resolve().parent.parent / "hook.py")
 SID = "0b6c3a52-2f4e-4c1e-9d47-5d1c9a7e8f01"
 PARENT = 4242
 
+class AllOn:
+    """Every switch on: these tests are about the tools, not the switches."""
+    def check(self, tool_id):
+        return True, "allowed"
+
+
+OPEN = status_mcp.ToolGate(AllOn())
+
 
 @pytest.fixture
 def dirs(tmp_path):
@@ -100,7 +108,8 @@ def ctx(tmp_path):
     sessions.mkdir()
     cards.mkdir()
     (sessions / f"{PARENT}.json").write_text(json.dumps({"pid": PARENT, "sessionId": SID}))
-    return status_mcp.Context(sessions, cards, PARENT, clock=lambda: 5, inbox_dir=tmp_path / "inbox")
+    return status_mcp.Context(sessions, cards, PARENT, clock=lambda: 5, inbox_dir=tmp_path / "inbox",
+                              gate=OPEN)
 
 
 def report(ctx, args):
