@@ -26,6 +26,10 @@ and the machine label live in `config/bix.json` and `config/broker.json`.
   `show ID`, `add PROJECT TEXT [--why] [--notes]`. Agents use `add_todo`/`list_todos`.
 - `status_mcp.py` is the user-level `jobs-status` MCP server. Re-register after
   moving the checkout: `claude mcp add --scope user jobs-status -- python3 -I <path>/status_mcp.py`.
+  Every tool call passes the mcp.bix.computer gate first (bix-infra
+  `mcp/capabilities.py`, paths under `capabilities` in `config/broker.json`). If the
+  gate can't load, only `report_status` stays on. A new tool needs a
+  `capabilities.toml` entry in bix-infra, or it's refused.
 
 ## Code rules
 

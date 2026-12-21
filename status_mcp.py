@@ -17,24 +17,37 @@ session it acts for is the one whose pid is this process's parent
 todosDb, todosExport and appsRoot come from config/broker.json (JOBS_BROKER_CONFIG);
 without todosDb both todo tools refuse.
 
+Every tool is gated by the switches on mcp.bix.computer (allowed = ceiling - toggles,
+bix-infra/plans/capabilities/PLAN.md): bix-infra's stdlib-only capabilities module is
+loaded by path, and its Gate is asked on every tools/call before anything happens;
+tools/list leaves out what it refuses. Paths come from the config's optional
+"capabilities" object (module, manifest, services, toggles; CAPABILITY_DEFAULTS). If the
+module or the manifest can't be loaded, only ALLOWED_WITHOUT_GATE stays on: status cards
+never stop because of the switch system (Matt, 2026-12-21).
+
 Stdlib only, Python 3.9 syntax, run with `python3 -I status_mcp.py`; it imports the
 broker's stdlib-only todo module from its own checkout, as tick.py does. Messages are
 newline-delimited JSON-RPC on stdin/stdout; diagnostics go to stderr.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
+import logging
 import os
 import re
 import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from types import ModuleType
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I leaves the script dir out
 from broker import todos_db as DB  # noqa: E402
 import inbox as INBOX  # noqa: E402
+
+log = logging.getLogger("status_mcp")
 
 PROTOCOL = "2024-11-05"
 BLOCKED_ON = ("you", "limit", "ci", "deploy", "task", "other")
@@ -135,6 +148,97 @@ LIST_TODOS = {
     },
 }
 MAX_LIST_WHY = 300
+
+# --- The switches on mcp.bix.computer --------------------------------------------------
+
+AGENT = "claude-code"
+TOOL_IDS = {"report_status": "jobs.report_status", "add_todo": "jobs.add_todo",
+            "list_todos": "jobs.list_todos"}            # tool name -> manifest id
+TOOL_KINDS = {"jobs.report_status": "act", "jobs.add_todo": "act", "jobs.list_todos": "read"}
+# On when the capabilities module or manifest can't be loaded at all (Matt's call).
+ALLOWED_WITHOUT_GATE = frozenset({"jobs.report_status"})
+CAPABILITY_DEFAULTS = {
+    "module": "~/apps/bix-infra/mcp/capabilities.py",
+    "manifest": "~/apps/bix-infra/capabilities.toml",
+    "services": "~/apps/bix-infra/services.toml",
+    "toggles": "~/mcp-data/toggles.json",
+}
+
+
+class Checker(Protocol):
+    def check(self, tool_id: str) -> Tuple[bool, str]: ...
+
+
+class ToolGate:
+    """Which of this server's tools may run now. `checker` is the capabilities module's
+    Gate, or None when it couldn't be loaded (`why`): then only ALLOWED_WITHOUT_GATE."""
+
+    def __init__(self, checker: Optional[Checker], why: str = "",
+                 manifest_failed: Optional[Callable[[str], str]] = None) -> None:
+        self.checker = checker
+        self.why = why
+        # The reason the Gate gives when the manifest itself can't be read (the module's
+        # decide() on no tools), so that case falls back like a missing module.
+        self.manifest_failed = manifest_failed
+
+    def _fallback(self, tool_id: str, why: str) -> Tuple[bool, str]:
+        if tool_id in ALLOWED_WITHOUT_GATE:
+            return True, f"allowed: kept on while the switches can't be loaded ({why})"
+        return False, f"refused: the switches can't be loaded ({why})"
+
+    def check(self, tool_id: str) -> Tuple[bool, str]:
+        if self.checker is None:
+            return self._fallback(tool_id, self.why)
+        try:
+            allowed, reason = self.checker.check(tool_id)
+        except Exception as e:  # foreign code: a bug in it must not take the server down
+            log.error("capabilities gate FAILED on %s: %s: %s", tool_id, e.__class__.__name__, e)
+            return self._fallback(tool_id, f"the gate failed: {e.__class__.__name__}")
+        if (not allowed and self.manifest_failed is not None
+                and reason == self.manifest_failed(tool_id)):
+            return self._fallback(tool_id, "the capabilities manifest is invalid")
+        return allowed, reason
+
+
+def _load_module(path: Path) -> ModuleType:
+    """bix-infra's capabilities module, by explicit path (no sys.path into the apps tree)."""
+    name = "bix_capabilities"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no module loader for {path.name}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod   # dataclasses look their module up while it executes
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        del sys.modules[name]
+        raise
+    for attr in ("Gate", "check_implemented", "decide"):
+        if not hasattr(mod, attr):
+            raise ImportError(f"{path.name} has no {attr}")
+    return mod
+
+
+def load_gate(paths: Dict[str, Path]) -> ToolGate:
+    """The gate for this server's tools, after the startup check of TOOL_KINDS against the
+    manifest. Every problem is an ERROR line on stderr; nothing here stops the server."""
+    missing = [f"{k} {paths[k]}" for k in ("module", "manifest", "services") if not paths[k].is_file()]
+    if missing:
+        why = "missing: " + ", ".join(missing)
+        log.error("capabilities FAILED, only %s stays on: %s", ", ".join(sorted(ALLOWED_WITHOUT_GATE)), why)
+        return ToolGate(None, why)
+    try:
+        mod = _load_module(paths["module"])
+        problems = mod.check_implemented(AGENT, TOOL_KINDS, paths["manifest"], paths["services"])
+        checker = mod.Gate(AGENT, paths["manifest"], paths["services"], paths["toggles"])
+    except Exception as e:  # foreign code, loaded by path: any failure means no gate
+        why = f"module failed to load: {e.__class__.__name__}: {e}"
+        log.error("capabilities FAILED, only %s stays on: %s", ", ".join(sorted(ALLOWED_WITHOUT_GATE)), why)
+        return ToolGate(None, why)
+    for p in problems:
+        log.error("capabilities manifest check FAILED: %s", p)
+    decide = mod.decide
+    return ToolGate(checker, manifest_failed=lambda tid: decide(None, None, AGENT, tid)[1])
 
 
 class CardError(ValueError):
@@ -239,7 +343,9 @@ class Context:
     def __init__(self, sessions_dir: Path, cards_dir: Path, ppid: int,
                  clock: Callable[[], int] = lambda: int(time.time() * 1000),
                  todos_db: Optional[Path] = None, todos_export: Optional[Path] = None,
-                 apps_root: Optional[Path] = None, inbox_dir: Optional[Path] = None) -> None:
+                 apps_root: Optional[Path] = None, inbox_dir: Optional[Path] = None,
+                 *, gate: ToolGate) -> None:
+        self.gate = gate                  # the switches on mcp.bix.computer
         self.inbox_dir = inbox_dir if inbox_dir is not None else INBOX.default_dir()
         self.sessions_dir = sessions_dir
         self.cards_dir = cards_dir
@@ -308,12 +414,16 @@ def list_todos(args: Any, ctx: Context) -> Dict[str, Any]:
 
 def call_tool(params: Dict[str, Any], ctx: Context) -> Dict[str, Any]:
     name = params.get("name")
+    tool_id = TOOL_IDS.get(name) if isinstance(name, str) else None
+    if tool_id is None:
+        raise CardError(f"unknown tool {name!r}")
+    allowed, reason = ctx.gate.check(tool_id)   # at call time, before anything else
+    if not allowed:
+        raise CardError(f"{name} is switched off on mcp.bix.computer ({reason}).")
     if name == ADD_TODO["name"]:
         return add_todo(params.get("arguments") or {}, ctx)
     if name == LIST_TODOS["name"]:
         return list_todos(params.get("arguments") or {}, ctx)
-    if name != TOOL["name"]:
-        raise CardError(f"unknown tool {name!r}")
     args = params.get("arguments") or {}
     card = validate(args)
     ids = _ack_ids(args.get("ack"))
@@ -357,7 +467,9 @@ def handle(msg: Dict[str, Any], ctx: Context) -> Optional[Dict[str, Any]]:
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [TOOL, ADD_TODO, LIST_TODOS]}
+        # A courtesy to the model: the real check is on the call.
+        result = {"tools": [t for t in (TOOL, ADD_TODO, LIST_TODOS)
+                            if ctx.gate.check(TOOL_IDS[t["name"]])[0]]}
     elif method == "tools/call":
         try:
             result = call_tool(msg.get("params") or {}, ctx)
@@ -369,20 +481,40 @@ def handle(msg: Dict[str, Any], ctx: Context) -> Optional[Dict[str, Any]]:
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
-def todo_settings() -> Dict[str, Optional[Path]]:
-    """todosDb, todosExport and appsRoot from the broker's config, as the broker and tick
-    read them. Without todosDb there are no todo tools."""
+def _broker_config() -> Any:
+    """config/broker.json (JOBS_BROKER_CONFIG) parsed, or None if it's missing or unreadable."""
     default = Path(__file__).resolve().parent / "config" / "broker.json"
     path = Path(os.environ.get("JOBS_BROKER_CONFIG", str(default)))
-    keys = {"db": "todosDb", "export": "todosExport", "apps": "appsRoot"}
     try:
-        raw = json.loads(path.read_text())
+        return json.loads(path.read_text())
     except FileNotFoundError:
-        return {k: None for k in keys}
+        return None
     except (OSError, ValueError) as e:
-        print(f"status_mcp: broker config unreadable, the todo tools are off: {e.__class__.__name__}",
-              file=sys.stderr, flush=True)
-        return {k: None for k in keys}
+        log.error("broker config unreadable, the todo tools are off and the switches use "
+                  "their default paths: %s", e.__class__.__name__)
+        return None
+
+
+def capability_paths(raw: Any) -> Dict[str, Path]:
+    """The config's optional "capabilities" object over CAPABILITY_DEFAULTS."""
+    cfg = raw.get("capabilities") if isinstance(raw, dict) else None
+    if cfg is not None and not isinstance(cfg, dict):
+        log.error("broker config: capabilities is not an object, using the default paths")
+        cfg = None
+    out: Dict[str, Path] = {}
+    for k, default in CAPABILITY_DEFAULTS.items():
+        v = cfg.get(k) if cfg is not None else None
+        if v is not None and not (isinstance(v, str) and v):
+            log.error("broker config: capabilities.%s is not a path, using the default", k)
+            v = None
+        out[k] = Path(os.path.expanduser(v or default))
+    return out
+
+
+def todo_settings(raw: Any) -> Dict[str, Optional[Path]]:
+    """todosDb, todosExport and appsRoot from the broker's config, as the broker and tick
+    read them. Without todosDb there are no todo tools."""
+    keys = {"db": "todosDb", "export": "todosExport", "apps": "appsRoot"}
     out: Dict[str, Optional[Path]] = {}
     for k, key in keys.items():
         v = raw.get(key) if isinstance(raw, dict) else None
@@ -391,14 +523,19 @@ def todo_settings() -> Dict[str, Optional[Path]]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO,
+                        format="%(name)s: %(levelname)s %(message)s")
     home = Path(os.path.expanduser("~"))
-    todo = todo_settings()
+    raw = _broker_config()
+    todo = todo_settings(raw)
+    gate = load_gate(capability_paths(raw))
     ctx = Context(
         sessions_dir=home / ".claude" / "sessions",
         cards_dir=Path(os.environ.get("JOBS_CARDS", str(home / "jobs" / "cards"))),
         ppid=os.getppid(),
         todos_db=todo["db"], todos_export=todo["export"],
         apps_root=todo["apps"],   # where a session's project folder is found, for By
+        gate=gate,
     )
     for line in sys.stdin:
         if not line.strip():
