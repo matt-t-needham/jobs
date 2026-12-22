@@ -29,7 +29,8 @@ and the machine label live in `config/bix.json` and `config/broker.json`.
   Every tool call passes the mcp.bix.computer gate first (bix-infra
   `mcp/capabilities.py`, paths under `capabilities` in `config/broker.json`). If the
   gate can't load, only `report_status` stays on. A new tool needs a
-  `capabilities.toml` entry in bix-infra, or it's refused.
+  `capabilities.toml` entry in bix-infra, or it's refused. Each call also appends one
+  line to `capabilities.usage_log` for metrics.bix: tool, result and ms, never arguments.
 
 ## Code rules
 

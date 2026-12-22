@@ -109,7 +109,7 @@ def ctx(tmp_path):
     cards.mkdir()
     (sessions / f"{PARENT}.json").write_text(json.dumps({"pid": PARENT, "sessionId": SID}))
     return status_mcp.Context(sessions, cards, PARENT, clock=lambda: 5, inbox_dir=tmp_path / "inbox",
-                              gate=OPEN)
+                              gate=OPEN, usage_log=tmp_path / "usage.log")
 
 
 def report(ctx, args):
