@@ -25,6 +25,9 @@ tools/list leaves out what it refuses. Paths come from the config's optional
 module or the manifest can't be loaded, only ALLOWED_WITHOUT_GATE stays on: status cards
 never stop because of the switch system (Matt, 2026-12-21).
 
+Every call of one of these tools appends one line to the usage log (capabilities.usage_log),
+for metrics.bix to count: the tool, how it went and how long it took, nothing else.
+
 Stdlib only, Python 3.9 syntax, run with `python3 -I status_mcp.py`; it imports the
 broker's stdlib-only todo module from its own checkout, as tick.py does. Messages are
 newline-delimited JSON-RPC on stdin/stdout; diagnostics go to stderr.
@@ -162,6 +165,7 @@ CAPABILITY_DEFAULTS = {
     "manifest": "~/apps/bix-infra/capabilities.toml",
     "services": "~/apps/bix-infra/services.toml",
     "toggles": "~/mcp-data/toggles.json",
+    "usage_log": "~/apps/bix-infra/logs/mcp-tools/bix-tools.log",   # shared with bix-tools
 }
 
 
@@ -242,7 +246,21 @@ def load_gate(paths: Dict[str, Path]) -> ToolGate:
 
 
 class CardError(ValueError):
-    """The arguments don't make a card. The message goes back to the model."""
+    """A call that can't be done; the message goes back to the model. `result` is what the
+    usage log says of it: CardError itself means the arguments were rejected."""
+    result = "bad_input"
+
+
+class SwitchedOff(CardError):
+    result = "refused"
+
+
+class Unavailable(CardError):
+    result = "unavailable"
+
+
+class CallFailed(CardError):
+    result = "error"
 
 
 def _text(v: Any, field: str) -> Optional[str]:
@@ -290,12 +308,12 @@ def session_file(sessions_dir: Path, ppid: int) -> Dict[str, Any]:
     try:
         d = json.loads((sessions_dir / f"{ppid}.json").read_bytes())
     except (OSError, ValueError) as e:
-        raise CardError(f"no session file for this server's parent process ({e.__class__.__name__})")
+        raise CallFailed(f"no session file for this server's parent process ({e.__class__.__name__})")
     if not isinstance(d, dict):
-        raise CardError("the session file for this server's parent process isn't an object")
+        raise CallFailed("the session file for this server's parent process isn't an object")
     sid = d.get("sessionId")
     if d.get("pid") != ppid or not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
-        raise CardError("the session file for this server's parent process doesn't match")
+        raise CallFailed("the session file for this server's parent process doesn't match")
     return d
 
 
@@ -344,8 +362,10 @@ class Context:
                  clock: Callable[[], int] = lambda: int(time.time() * 1000),
                  todos_db: Optional[Path] = None, todos_export: Optional[Path] = None,
                  apps_root: Optional[Path] = None, inbox_dir: Optional[Path] = None,
-                 *, gate: ToolGate) -> None:
+                 *, gate: ToolGate, usage_log: Path) -> None:
         self.gate = gate                  # the switches on mcp.bix.computer
+        self.usage_log = usage_log        # no default: nothing writes the real log by accident
+        self.usage_warned = False         # one warning per process when it can't be written
         self.inbox_dir = inbox_dir if inbox_dir is not None else INBOX.default_dir()
         self.sessions_dir = sessions_dir
         self.cards_dir = cards_dir
@@ -362,7 +382,7 @@ def _text_result(text: str, error: bool = False) -> Dict[str, Any]:
 
 def _todos_db(ctx: Context) -> Path:
     if ctx.todos_db is None:
-        raise CardError("todos are off on this machine: config/broker.json has no todosDb")
+        raise Unavailable("todos are off on this machine: config/broker.json has no todosDb")
     return ctx.todos_db
 
 
@@ -412,14 +432,48 @@ def list_todos(args: Any, ctx: Context) -> Dict[str, Any]:
     return _text_result(json.dumps(out, ensure_ascii=False))
 
 
+def log_usage(ctx: Context, tool_id: str, result: str, ms: int) -> None:
+    """One line per call for metrics.bix. Never arguments, output or session ids."""
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ctx.clock() // 1000))
+    level = "INFO" if result in ("ok", "bad_input") else "WARNING"   # as bix-tools does
+    line = f"{stamp} {level} jobs-status tool call agent={AGENT} tool={tool_id} result={result} ms={ms}\n"
+    try:
+        with open(ctx.usage_log, "a", encoding="utf-8") as f:   # opened per line: rotation works
+            f.write(line)
+    except OSError as e:
+        # Deliberate best-effort: counting a call must never fail it. Said once per process.
+        if not ctx.usage_warned:
+            ctx.usage_warned = True
+            log.warning("usage log not written, calls aren't being counted: %s", e.strerror)
+
+
 def call_tool(params: Dict[str, Any], ctx: Context) -> Dict[str, Any]:
     name = params.get("name")
     tool_id = TOOL_IDS.get(name) if isinstance(name, str) else None
     if tool_id is None:
-        raise CardError(f"unknown tool {name!r}")
+        raise CardError(f"unknown tool {name!r}")   # not one of ours: no usage line
+    start = time.monotonic()
+    result = "error"   # what stands if something unexpected is raised
+    try:
+        out = _run_tool(name, tool_id, params, ctx)
+        result = "error" if out["isError"] else "ok"
+        return out
+    except CardError as e:
+        result = e.result
+        raise
+    except (OSError, sqlite3.Error):
+        if (tool_id != "jobs.report_status" and ctx.todos_db is not None
+                and not os.path.exists(ctx.todos_db)):
+            result = "unavailable"   # no todo database, and it couldn't be made
+        raise
+    finally:
+        log_usage(ctx, tool_id, result, int((time.monotonic() - start) * 1000))
+
+
+def _run_tool(name: str, tool_id: str, params: Dict[str, Any], ctx: Context) -> Dict[str, Any]:
     allowed, reason = ctx.gate.check(tool_id)   # at call time, before anything else
     if not allowed:
-        raise CardError(f"{name} is switched off on mcp.bix.computer ({reason}).")
+        raise SwitchedOff(f"{name} is switched off on mcp.bix.computer ({reason}).")
     if name == ADD_TODO["name"]:
         return add_todo(params.get("arguments") or {}, ctx)
     if name == LIST_TODOS["name"]:
@@ -437,7 +491,7 @@ def call_tool(params: Dict[str, Any], ctx: Context) -> Dict[str, Any]:
         try:
             done, unknown = INBOX.ack(ctx.inbox_dir, sid, ids, ctx.clock())
         except ValueError as e:   # a session id the inbox can't name (not a UUID)
-            raise CardError(f"cannot acknowledge: {e}")
+            raise CallFailed(f"cannot acknowledge: {e}")
         if done:
             said.append(f"Acknowledged {len(done)} message(s).")
         if unknown:
@@ -528,14 +582,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     home = Path(os.path.expanduser("~"))
     raw = _broker_config()
     todo = todo_settings(raw)
-    gate = load_gate(capability_paths(raw))
+    paths = capability_paths(raw)
+    gate = load_gate(paths)
     ctx = Context(
         sessions_dir=home / ".claude" / "sessions",
         cards_dir=Path(os.environ.get("JOBS_CARDS", str(home / "jobs" / "cards"))),
         ppid=os.getppid(),
         todos_db=todo["db"], todos_export=todo["export"],
         apps_root=todo["apps"],   # where a session's project folder is found, for By
-        gate=gate,
+        gate=gate, usage_log=paths["usage_log"],
     )
     for line in sys.stdin:
         if not line.strip():
