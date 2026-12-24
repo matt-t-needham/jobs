@@ -1,29 +1,12 @@
 /* jobs: bix design system (bix/CLAUDE.md). Tokens from bix.css, each with its
    Mocha literal so the page renders if bix.css can't load. The page is one
    screen: the list and the viewport scroll inside their own columns (§8). */
-*, *::before, *::after { box-sizing: border-box; }
-html, body { height: 100%; }
-body {
-  margin: 0;
-  height: 100dvh;
-  overflow: hidden;
-  background: var(--bix-bg, #1e1e2e);
-  color: var(--bix-text, #cdd6f4);
-  font-family: var(--bix-sans, "Helvetica Neue", Helvetica, Arial, sans-serif);
-}
-main {
-  height: 100dvh;
-  max-width: 72rem; margin: 0 auto;
-  padding: 1rem 16px 0;
-  display: flex; flex-direction: column;
-}
-h1 { font-size: 2rem; margin: 0.25rem 0 0.75rem; }
-.bix-site { font-size: 0.85rem; color: var(--bix-text-faint, #6c7086); }
-.bix-site a { color: inherit; text-decoration: none; }
-.bix-site a:hover { color: var(--bix-text, #cdd6f4); }
-.bix-site .sep { margin: 0 0.5em; color: var(--bix-border-strong, #45475a); }
-.bix-dot { font-style: normal; color: var(--bix-accent, #fab387); }
-.bix-title { font-weight: 300; letter-spacing: -0.035em; line-height: 1.08; }
+/* Chrome comes from the bix.css page kit (.bix-app > .bix-page > .bix-head, .bix-h1,
+   .bix-main.wide). Here the page is a column so the list and viewport fill the rest of
+   the screen and scroll on their own. */
+.bix-app > .bix-page { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
+.bix-page > .bix-head, .bix-page > .bix-h1 { flex: none; }
+.bix-page > .bix-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .mono { font-family: var(--bix-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace); }
 a:focus-visible { outline: 2px solid var(--bix-accent, #fab387); outline-offset: 2px; }
 
@@ -32,7 +15,13 @@ a:focus-visible { outline: 2px solid var(--bix-accent, #fab387); outline-offset:
 .notice {
   display: flex; align-items: baseline; gap: 0.5rem;
   margin: 0 0 0.35rem; font-size: 0.85rem;
-  color: var(--bix-warn, #f9e2af);
+  color: var(--bix-text-soft, #a6adc8);
+}
+/* A notice without its own mark gets the warning ring, so it never reads by colour alone. */
+.notice:not(.muted):not(.form-msg):not(:has(.mark))::before {
+  content: "!"; flex: none; align-self: center; display: inline-grid; place-items: center;
+  width: 12px; height: 12px; border: 1.5px solid var(--bix-warn, #f9e2af); border-radius: 50%;
+  font: 700 8px/1 var(--bix-sans, "Helvetica Neue", Helvetica, Arial, sans-serif); color: var(--bix-warn, #f9e2af);
 }
 .notice.muted { color: var(--bix-text-muted, #7f849c); }
 
@@ -101,11 +90,6 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
 .empty { flex: none; color: var(--bix-text-muted, #7f849c); }
 
 /* Viewport: goal, now, blocked, context. Hairlines between blocks. */
-.back {
-  display: inline-flex; align-items: center; min-height: 44px;
-  color: var(--bix-text-muted, #7f849c); text-decoration: none; font-size: 0.9rem;
-}
-.back:hover { color: var(--bix-text, #cdd6f4); }
 .v-head { padding: 0.25rem 0 0.8rem; border-bottom: 1px solid var(--bix-border, #313244); }
 .v-title {
   font-size: 1.4rem; font-weight: 300; letter-spacing: -0.02em;
@@ -138,25 +122,12 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
   font-size: 0.7rem; letter-spacing: 0.1em; text-transform: uppercase;
   color: var(--bix-text-faint, #6c7086);
 }
-.views { display: flex; gap: 1.1rem; margin: -0.25rem 0 0.75rem; font-size: 0.9rem; }
-.views a { color: var(--bix-text-muted, #7f849c); text-decoration: none; min-height: 44px; display: inline-flex; align-items: center; }
-.views a:hover { color: var(--bix-text, #cdd6f4); }
+.views { flex: none; margin: 0 0 0.75rem; }
 .pr-link { color: var(--bix-text, #cdd6f4); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
-.steps .btn { margin-left: auto; flex: none; min-height: 36px; }
+.steps .bix-button { margin-left: auto; flex: none; }
 .steps li { flex-wrap: wrap; }
 .steps .step-text { flex: 1 1 10rem; }
 
-.btn {
-  min-height: 44px; min-width: 44px; padding: 0 1rem;
-  font: inherit; font-size: 0.95rem;
-  color: var(--bix-on-accent, #1e1e2e); background: var(--bix-accent, #fab387);
-  border: 1px solid var(--bix-accent, #fab387); border-radius: 8px; cursor: pointer;
-}
-.btn.quiet {
-  color: var(--bix-text, #cdd6f4); background: transparent;
-  border-color: var(--bix-border-strong, #45475a);
-}
-.btn:disabled { opacity: 0.5; cursor: default; }
 
 .turn { padding: 0.5rem 0; }
 .turn + .turn { border-top: 1px solid var(--bix-border, #313244); }
@@ -205,22 +176,14 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
   font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase;
   color: var(--bix-text-faint, #6c7086);
 }
-.filter select, .field input, .field textarea, .todo-form select {
-  min-height: 44px; width: 100%; padding: 0 0.6rem;
-  font: inherit; font-size: 16px;  /* 16px so iOS doesn't zoom */
-  color: var(--bix-text, #cdd6f4); background: var(--bix-bg-sunken, #181825);
-  border: 1px solid var(--bix-border-strong, #45475a); border-radius: 8px;
-}
-.filter select:focus-visible, .field input:focus-visible, .field textarea:focus-visible, .btn:focus-visible {
-  outline: 2px solid var(--bix-accent, #fab387); outline-offset: 2px;
-}
+.filter select.bix-input { padding: 0 0.6rem; }
 .new-todo { display: inline-flex; align-items: center; margin: 0 0 0.5rem; text-decoration: none; }
 .todo-form { display: flex; flex-direction: column; gap: 0.75rem; padding-top: 0.4rem; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .form-msg:empty { display: none; }
 /* Text, Why and Notes span lines: the field grows with the text (app.js), and can be
    dragged taller; what's shown keeps its line breaks. */
-.field textarea {
+.field textarea.bix-input {
   min-height: 88px; padding: 0.6rem; line-height: 1.4; resize: vertical; overflow-y: auto;
 }
 .todo-text { white-space: pre-wrap; }
@@ -336,13 +299,7 @@ h2 .count { margin-left: 0.5em; letter-spacing: 0; }
 /* Redirects: the box, then Matt's messages newest first, each with its state's shape
    (queued dashed ring, delivered half-filled ring, acknowledged tick) and its word. */
 .redirect { display: flex; flex-direction: column; gap: 0.5rem; }
-.redirect-input {
-  width: 100%; min-height: 5.5rem; padding: 0.5rem 0.6rem; resize: vertical;
-  font: inherit; font-size: 16px;  /* 16px so iOS doesn't zoom */
-  color: var(--bix-text, #cdd6f4); background: var(--bix-bg-sunken, #181825);
-  border: 1px solid var(--bix-border-strong, #45475a); border-radius: 8px;
-}
-.redirect-input:focus-visible { outline: 2px solid var(--bix-accent, #fab387); outline-offset: 2px; }
+.redirect-input.bix-input { min-height: 5.5rem; padding: 0.5rem 0.6rem; }
 .msgs { list-style: none; margin: 0; padding: 0; }
 .msg { padding: 0.5rem 0; }
 .msg + .msg { border-top: 1px solid var(--bix-border, #313244); }
