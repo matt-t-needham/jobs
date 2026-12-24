@@ -4,22 +4,26 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Jobs</title>
-<link rel="stylesheet" href="https://bix.computer/bix.css">
+<link rel="stylesheet" href="https://bix.computer/bix.css?v=kit1">
 <link rel="icon" type="image/svg+xml" href="https://bix.computer/favicon.svg">
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/app.js" defer></script>
 </head>
-<body data-view="list">
-<main>
-  <nav class="bix-site" id="site" aria-label="Site"></nav>
-  <h1 class="bix-title">Jobs<i class="bix-dot">.</i></h1>
-  <nav class="views" aria-label="Views"><a href="#">Tasks</a><a href="#todos">Todos</a><a href="#projects">Projects</a></nav>
-  <div id="notices" aria-live="polite"></div>
-  <div class="wb">
-    <div id="projects" class="list"></div>
-    <section id="view" class="viewport" aria-label="Selected task"></section>
-  </div>
-  <p id="empty" class="empty" hidden>Nothing running.</p>
-</main>
+<body class="bix-app" data-view="list">
+<div class="bix-page">
+  <header class="bix-head">
+    <nav class="bix-site" id="site" aria-label="Breadcrumb"></nav>
+  </header>
+  <h1 class="bix-title bix-h1">Jobs<i class="bix-dot">.</i></h1>
+  <main class="bix-main wide">
+    <nav class="bix-tabs views" aria-label="Views"><a href="#">Tasks</a><a href="#todos">Todos</a><a href="#projects">Projects</a></nav>
+    <div id="notices" aria-live="polite"></div>
+    <div class="wb">
+      <div id="projects" class="list"></div>
+      <section id="view" class="viewport" aria-label="Selected task"></section>
+    </div>
+    <p id="empty" class="bix-empty empty" hidden>Nothing running.</p>
+  </main>
+</div>
 </body>
 </html>

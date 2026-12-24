@@ -121,6 +121,28 @@ function row(t) {
   return li;
 }
 
+// The breadcrumb follows the hash view: bix.computer / jobs / <view> / <item>.
+// Every level but the last is a link; the crumb is the only way back.
+function crumbTrail() {
+  const tasks = (state && state.tasks) || [];
+  const sel = selectedId();
+  if (sel) {
+    const t = tasks.find((x) => x.id === sel);
+    return [["sessions", "#"], [t ? (t.name || "untitled") : sel]];
+  }
+  if (location.hash === "#todos-new") return [["todos", "#todos"], ["new"]];
+  const todo = selectedTodo();
+  if (todo) {
+    const t = projectsData ? findTodo(todo) : null;
+    return [["todos", "#todos"], [t ? t.text : todo.id]];
+  }
+  if (location.hash === "#todos") return [["todos"]];
+  const project = selectedProject();
+  if (project) return [["projects", "#projects"], [project]];
+  if (location.hash === "#projects") return [["projects"]];
+  return [];
+}
+
 function renderSite() {
   const nav = document.getElementById("site");
   nav.replaceChildren();
@@ -131,10 +153,23 @@ function renderSite() {
     a.href = site.url;
     nav.append(a);
   } else if (label) {
-    nav.append(label);
+    nav.append(el("span", null, label));
   }
-  if (label) nav.append(el("span", "sep", "/"));
-  nav.append("jobs");
+  const levels = [["jobs", "#"], ...crumbTrail()];
+  levels.forEach(([text, href], i) => {
+    if (i || label) nav.append(el("span", "sep", "/"));
+    const last = i === levels.length - 1;
+    const node = el(last ? "span" : "a", null, text);
+    if (last) node.setAttribute("aria-current", "page");
+    else node.href = href;
+    nav.append(node);
+  });
+  // Mark the tab for the current view.
+  const view = inTodos() ? "#todos" : inProjects() ? "#projects" : "#";
+  for (const a of document.querySelectorAll("nav.views a")) {
+    if (a.getAttribute("href") === view) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
   // The count of tasks blocked on Matt, so the tab says it from another tab. Not the
   // todos: there are always some, and they would swamp it.
   const n = state && state.queue ? state.queue.blocked.length : 0;
@@ -298,7 +333,7 @@ function suggestionRow(s) {
   a.firstChild.append(el("span", "name", "ai.Bix thinks this is done: " + (s.text || "untitled")));
   a.append(joined([el("span", "mono", s.project), s.actor ? el("span", null, s.actor) : null]));
   const actions = el("div", "actions");
-  const act = (action, label) => button(label, action === "todo_suggestion_done" ? "btn" : "btn quiet", async () => {
+  const act = (action, label) => button(label, action === "todo_suggestion_done" ? "bix-button" : "bix-button ghost", async () => {
     actions.querySelectorAll("button").forEach((b) => { b.disabled = true; });
     try {
       await api(action, { suggestionId: s.suggestionId });
@@ -519,7 +554,7 @@ function reviewNodes(t) {
     if (r.action) {
       if (!r.state) nodes.push(muted("The session says its work is finished. One review per PR, within the usage limits."));
       const label = r.action === "retry" ? "Retry review" : "Run fresh-eyes review";
-      const b = button(many ? label + " of #" + r.pr : label, "btn", () => startReview(t, r));
+      const b = button(many ? label + " of #" + r.pr : label, "bix-button small", () => startReview(t, r));
       b.disabled = reviewSending.has(id);
       const row = el("div", "actions");
       row.append(b);
@@ -603,12 +638,12 @@ function redirectBox(t) {
     const section = el("section", "v-block redirect");
     const label = el("label", "field");
     label.append(el("span", "bix-label", "Redirect"));
-    const input = el("textarea", "redirect-input");
+    const input = el("textarea", "bix-input redirect-input");
     input.rows = 3;
     input.maxLength = REDIRECT_MAX;
     input.placeholder = "Tell this session what to change. It reads it on its next tool call or stop.";
     label.append(input);
-    const send = el("button", "btn", "Send");
+    const send = el("button", "bix-button", "Send");
     send.type = "button";
     const msg = el("p", "notice form-msg");
     const actions = el("div", "actions");
@@ -643,9 +678,7 @@ function renderView() {
     view.append(el("p", "v-muted", state ? "That session is no longer listed." : "Connecting…"));
     return;
   }
-  const back = el("a", "back", "All sessions");
-  back.href = "#";
-  view.append(back, viewport(t));
+  view.append(viewport(t));
 }
 
 
@@ -774,7 +807,7 @@ function stateMark(s) {
 function select(label, value, options, onChange) {
   const wrap = el("label", "filter");
   wrap.append(el("span", "bix-label", label));
-  const s = el("select");
+  const s = el("select", "bix-input");
   for (const [v, text] of options) {
     const o = el("option", null, text);
     o.value = v;
@@ -829,7 +862,7 @@ function renderTodoList() {
       (v) => { todoFilter.state = v; render(); }),
   );
   root.append(filters);
-  const add = el("a", "btn quiet new-todo", "New todo");
+  const add = el("a", "bix-button ghost new-todo", "New todo");
   add.href = "#todos-new";
   root.append(add);
   if (projectsErr) root.append(el("p", "notice", projectsErr));
@@ -848,7 +881,7 @@ function renderTodoList() {
 function field(label, name, value, required) {
   const wrap = el("label", "field");
   wrap.append(el("span", "bix-label", label));
-  const input = el("textarea");
+  const input = el("textarea", "bix-input");
   input.name = name;
   input.value = value || "";
   input.required = !!required;
@@ -894,10 +927,10 @@ function todoForm(t) {
   form.append(field("Todo", "text", t && fullText(t), true), field("Why", "why", t && t.why),
     field("Notes", "notes", t && t.notes));
   const actions = el("div", "actions");
-  const save = el("button", "btn", t ? "Save" : "Add");
+  const save = el("button", "bix-button", t ? "Save" : "Add");
   save.type = "submit";
   actions.append(save);
-  if (t) actions.append(button("Cancel", "btn quiet", closeForm));
+  if (t) actions.append(button("Cancel", "bix-button ghost", closeForm));
   form.append(actions);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -923,28 +956,28 @@ function todoActions(t) {
     todoWrite("todo_set", { project: t.project, todoId: t.id, expected: t.state, to });
   };
   const nodes = [];
-  if (t.state === 0) nodes.push(button("Mark ready", "btn", set(1)));
+  if (t.state === 0) nodes.push(button("Mark ready", "bix-button", set(1)));
   if (t.state === 1) {
-    nodes.push(button("Start now", "btn", () => {
+    nodes.push(button("Start now", "bix-button", () => {
       if (!window.confirm("Start the " + t.project + " agent on this todo now?")) return;
       todoWrite("todo_start", { project: t.project, todoId: t.id });
     }));
-    nodes.push(button("Not ready", "btn quiet", set(0)));
+    nodes.push(button("Not ready", "bix-button ghost", set(0)));
   }
   if (t.state === 2) {
-    nodes.push(button("Release", "btn quiet", set(1,
+    nodes.push(button("Release", "bix-button ghost", set(1,
       "Release this todo back to ready to start? The agent working on it stops being its owner.")));
   }
   if (t.state <= 2) {
-    nodes.push(button("Edit", "btn quiet", () => {
+    nodes.push(button("Edit", "bix-button ghost", () => {
       formOpen = location.hash;
       todoMsg = null;
       renderTodoView(true);
     }));
-    nodes.push(button("Mark complete", "btn quiet", set(3, "Mark this todo done? Done can't be undone here.")));
-    nodes.push(button("Dismiss", "btn quiet", set(4, "Dismiss this todo? It moves to Dismissed, and Restore brings it back.")));
+    nodes.push(button("Mark complete", "bix-button ghost", set(3, "Mark this todo done? Done can't be undone here.")));
+    nodes.push(button("Dismiss", "bix-button ghost", set(4, "Dismiss this todo? It moves to Dismissed, and Restore brings it back.")));
   }
-  if (t.state === 4) nodes.push(button("Restore", "btn", set(0)));
+  if (t.state === 4) nodes.push(button("Restore", "bix-button", set(0)));
   const row = el("div", "actions");
   row.append(...nodes);
   return row;
@@ -965,9 +998,6 @@ function renderTodoView(force) {
     view.append(el("p", "v-muted", "Pick a todo to see it, or add a new one."));
     return;
   }
-  const back = el("a", "back", "All todos");
-  back.href = "#todos";
-  view.append(back);
   view.append(el("p", "notice form-msg", todoMsg || ""));
   if (isNew) {
     formOpen = location.hash;
@@ -1066,9 +1096,6 @@ function todoRow(project, it) {
 function renderProjectView(name) {
   const view = document.getElementById("view");
   view.replaceChildren();
-  const back = el("a", "back", "All projects");
-  back.href = "#projects";
-  view.append(back);
   const p = projectsData && projectsData.projects.find((x) => x.name === name);
   if (!p) {
     view.append(el("p", "v-muted", projectsData ? "No todo file for this project." : "Loading…"));
